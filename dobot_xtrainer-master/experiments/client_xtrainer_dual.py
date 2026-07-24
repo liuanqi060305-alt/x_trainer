@@ -38,7 +38,7 @@ import tyro
 from dobot_control.env import RobotEnv
 from dobot_control.robots.robot_node import ZMQClientRobot
 from dobot_control.cameras.realsense_camera import RealSenseCamera
-from scripts.manipulate_utils import load_ini_data_camera
+from scripts.manipulate_utils import load_ini_data_camera, load_ini_data_hands
 
 from openpi_client import image_tools
 from openpi_client import websocket_client_policy
@@ -286,9 +286,11 @@ def reset_to_start(env: RobotEnv):
     move_slowly(env, curr, reset_joints)
     time.sleep(1)
 
-    # 拍照初始位（夹爪张开）
-    photo_left = np.deg2rad([-90, 0, -90, 0, 90, 90, 57])
-    photo_right = np.deg2rad([90, 0, 90, 0, -90, -90, 57])
+    # 拍照初始位：前 6 关节从 ini 的 start_joints 读取，夹爪张开
+    _, hands_dict = load_ini_data_hands()
+    gripper_open = np.deg2rad(57)
+    photo_left = np.concatenate([hands_dict["HAND_LEFT"].start_joints, [gripper_open]])
+    photo_right = np.concatenate([hands_dict["HAND_RIGHT"].start_joints, [gripper_open]])
     photo_joints = np.concatenate([photo_left, photo_right])
     curr = env.get_obs()["joint_positions"]
     move_slowly(env, curr, photo_joints)
