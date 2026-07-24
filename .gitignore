@@ -1,0 +1,62 @@
+# === Python ===
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# === 虚拟环境 ===
+.venv/
+venv/
+env/
+.env
+
+# === 模型权重 / 数据集（体积大，用外部存储管理）===
+*.ckpt
+*.pth
+*.pt
+*.safetensors
+*.bin
+*.h5
+*.hdf5
+*.npy
+*.npz
+datasets/
+data/
+
+# === IDE ===
+.idea/
+.vscode/
+*.swp
+*.swo
+*.sw?
+
+# === 日志 / 临时文件 ===
+*.log
+logs/
+tmp/
+temp/
+
+# === macOS / Windows ===
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# === Jupyter ===
+.ipynb_checkpoints/
+*.ipynb
+
+# === C 扩展编译产物（DynamixelSDK 等）===
+*.so
+*.dll
+*.dylib
+*.o
+*.a
+
+# === requirements 备份 ===
+*.txt.swp
+*.txt.swo
