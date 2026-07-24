@@ -1,4 +1,7 @@
 import os
+import sys
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.append(BASE_DIR)
 import glob
 import numpy as np
 from scripts.function_util import mk_dir
@@ -14,7 +17,7 @@ class Args:
 
 def main(args):
     root_dir = str(Path(__file__).parent.parent.parent / "datasets/")
-    dataset_dir = root_dir + "/" + args.dataset_name + "/collect_data/"
+    dataset_dir = root_dir + "/" + args.dataset_name + "/collect_data_scene1/"
     mk_dir(dataset_dir)
     output_video_dir = root_dir + "/" + args.dataset_name + "/output_videos/"
     mk_dir(output_video_dir)

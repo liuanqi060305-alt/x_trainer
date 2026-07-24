@@ -108,7 +108,7 @@ def load_data(one_dataset_dir):
 @click.option('-t', '--date_collect', required=True, default="20241010",  help='')
 @click.option('-n', '--idx', required=True, default="0",  help='')
 def main(root_dir, dataset_name, date_collect, idx):
-    dataset_dir = root_dir + "/" + dataset_name + "/collect_data/"
+    dataset_dir = root_dir + "/" + dataset_name + "/collect_data_scene1/"
     mk_dir(dataset_dir)
     output_video_dir = root_dir + "/" + dataset_name + "/output_videos/"
     mk_dir(output_video_dir)

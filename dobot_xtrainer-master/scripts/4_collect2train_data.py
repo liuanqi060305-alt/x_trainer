@@ -4,7 +4,7 @@ import os
 root_dir = "/home/dobot/projects/datasets/"
 dataset_name = "dataset_package_test"
 
-dataset_dir = root_dir + "/" + dataset_name + "/collect_data/"
+dataset_dir = root_dir + "/" + dataset_name + "/collect_data_scene1/"
 all_data_dir = os.listdir(dataset_dir)
 all_data_dir.sort(key=lambda x: int(x))
 print(all_data_dir)

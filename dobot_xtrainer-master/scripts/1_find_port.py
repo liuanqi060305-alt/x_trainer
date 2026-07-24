@@ -1,3 +1,7 @@
+import sys
+import os
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.append(BASE_DIR)
 from scripts.function_util import log_write, scan_port, free_limit_and_set_one
 from dobot_control.dynamixel.driver import DynamixelDriver
 from pathlib import Path

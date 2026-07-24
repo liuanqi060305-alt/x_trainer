@@ -121,6 +121,7 @@ def main(args):
 
     last_status = np.array(([0, 0, 0], [0, 0, 0]))  # init lock
     thread_button = threading.Thread(target=button_monitor_realtime, args=(agent,))
+    thread_button.daemon = True
     thread_button.start()
     print("button thread init success...")
 
@@ -131,9 +132,24 @@ def main(args):
         action = agent.act({})
         dev_what_to_do = what_to_do.copy()-last_status
         last_status = what_to_do.copy()
+
+        # button A: short press event. lock and unlock
         for i in range(2):
             if dev_what_to_do[i, 0] != 0:
                 agent.set_torque(i, not what_to_do[i, 0])
+
+        # button A: long press event. servo or not
+        if dev_what_to_do[0, 1] == 1 or dev_what_to_do[1, 1] == 1:
+            print("long press: servo ON")
+            for i in range(2):
+                if what_to_do[i, 1]:
+                    agent.set_torque(i, True)
+
+        if dev_what_to_do[0, 1] == -1 or dev_what_to_do[1, 1] == -1:
+            print("long press: servo OFF")
+            for i in range(2):
+                if dev_what_to_do[i, 1] == -1:
+                    agent.set_torque(i, False)
 
         wait_period(35, tic)
         toc = time.time()
@@ -141,4 +157,7 @@ def main(args):
 
 
 if __name__ == "__main__":
-    main(tyro.cli(Args))
+    try:
+        main(tyro.cli(Args))
+    except KeyboardInterrupt:
+        print("\n手动停止 (Ctrl+C)，主手保持当前锁定/力矩状态。")
