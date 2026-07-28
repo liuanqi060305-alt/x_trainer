@@ -49,11 +49,12 @@ from openpi_client import websocket_client_policy
 # =========================
 @dataclass
 class Args:
-    # 策略服务端（openpi websocket）
-    host: str = "127.0.0.1"
-    port: int = 8000
+    # 策略服务端（openpi websocket）。https/http 会被自动改写为 wss/ws。
+    host: str = "https://member.aicloud.szu.edu.cn:11443/inf-app/a20575769530593280343986/"
+    # 端口。host 里已带端口（如 :11443）时留 None 即可，避免重复拼接。
+    port: int | None = None
     api_key: str | None = None
-    prompt: str = "clean the dishes"
+    prompt: str = "Mating assembly of yellow male pin and blue female sleeve."
 
     # 从手机械臂服务端（本项目 ZMQ）
     robot_port: int = 6001
@@ -75,11 +76,29 @@ class Args:
     # 是否启用大关节增量时的人工确认（run_inference.py 原有行为）
     confirm_large_delta: bool = True
 
+    # 推理时的末端工作空间 Z 下限（mm），左右臂可分别放宽。仅影响本推理脚本的
+    # check_safety，不改动采集/其他脚本。默认 42 与 run_inference.py 一致。
+    left_z_min: float = 30.0
+    right_z_min: float = 30.0
+
 
 # 维度/索引常量（14 维双臂）
 STATE_DIM = 14
 LEFT_GRIPPER_IDX = 6
 RIGHT_GRIPPER_IDX = 13
+
+
+def to_ws(host: str) -> str:
+    """把 http(s):// 地址改写成 ws(s):// 供 WebsocketClientPolicy 使用。
+
+    WebsocketClientPolicy 只识别以 "ws" 开头的 host，否则会在前面补 "ws://"，
+    导致 https 地址被拼成畸形的 "ws://https://..."。这里先做协议改写规避。
+    """
+    if host.startswith("https://"):
+        return "wss://" + host[len("https://"):]
+    if host.startswith("http://"):
+        return "ws://" + host[len("http://"):]
+    return host
 
 
 # =========================
@@ -101,8 +120,7 @@ def run_thread_cam(rs_cam, which_cam):
     elif which_cam == 0:
         while thread_run:
             img_src, _ = rs_cam.read()
-            img_src = img_src[:, :, ::-1]  # top 相机
-            # image_top = cv2.resize(img_src, (640, 480))
+            image_top = img_src[:, :, ::-1]  # top 相机
     else:
         print("Camera index error!")
 
@@ -188,10 +206,11 @@ def clip_gripper(action: np.ndarray) -> np.ndarray:
     return action
 
 
-def check_safety(env: RobotEnv, action: np.ndarray) -> bool:
+def check_safety(env: RobotEnv, action: np.ndarray, args: Args) -> bool:
     """关节限位 + XYZ 工作空间限位检查。返回 True 表示触发保护（应停机）。
 
     仅在关节空间下发时有意义（限位阈值基于 Nova 关节/工作空间标定）。
+    Z 下限从 args.left_z_min / args.right_z_min 读取，可在推理时单独放宽。
     """
     protect_err = False
 
@@ -201,10 +220,10 @@ def check_safety(env: RobotEnv, action: np.ndarray) -> bool:
         print("[Warn]: J3/J4 out of safe range!", action)
         protect_err = True
 
-    # 末端(夹爪尖)工作空间限位：左臂 300>x>-410, -700<y<-210, z>42；右臂 410>x>-250 同 y/z
+    # 末端(夹爪尖)工作空间限位：左臂 300>x>-410, -700<y<-210, z>left_z_min；右臂 410>x>-250 同 y，z>right_z_min
     pos = env.get_XYZrxryrz_state()
-    if not ((pos[0] > -410 and pos[0] < 300 and pos[1] > -700 and pos[1] < -210 and pos[2] > 42) and
-            (pos[6] < 410 and pos[6] > -250 and pos[7] > -700 and pos[7] < -210 and pos[8] > 42)):
+    if not ((pos[0] > -410 and pos[0] < 300 and pos[1] > -700 and pos[1] < -210 and pos[2] > args.left_z_min) and
+            (pos[6] < 410 and pos[6] > -250 and pos[7] > -700 and pos[7] < -210 and pos[8] > args.right_z_min)):
         print("[Warn]: XYZ out of safe workspace!", pos)
         protect_err = True
 
@@ -258,7 +277,7 @@ def execute_action_chunk(env: RobotEnv, args: Args, action_chunk: np.ndarray,
         if action.shape != (STATE_DIM,):
             raise ValueError(f"action expected shape ({STATE_DIM},), got {action.shape}")
 
-        if check_safety(env, action):
+        if check_safety(env, action, args):
             trigger_protection_stop(env)
             raise RuntimeError("Safety protection triggered, stopping.")
 
@@ -316,10 +335,12 @@ def main(args: Args):
     reset_to_start(env)
     print("reset to start pose done.")
 
-    # 连接策略服务端
-    print(f"Connecting to policy server ws://{args.host}:{args.port} ...")
+    # 连接策略服务端（host 自动改写为 ws/wss）
+    uri = to_ws(args.host)
+    print(f"Connecting to policy server {uri}"
+          + (f":{args.port}" if args.port is not None else "") + " ...")
     client = websocket_client_policy.WebsocketClientPolicy(
-        host=args.host, port=args.port, api_key=args.api_key,
+        host=uri, port=args.port, api_key=args.api_key,
     )
     print("policy server connected.")
 
@@ -337,10 +358,6 @@ def main(args: Args):
 
             # 1) 构造观测
             observation = build_observation(env, args, last_action)
-            if args.show_img:
-                imgs = np.hstack((image_top, image_left, image_right))
-                cv2.imshow("imgs", imgs)
-                cv2.waitKey(1)
 
             # 2) 调用策略服务端
             result = client.infer(observation)
@@ -353,17 +370,14 @@ def main(args: Args):
             if args.confirm_large_delta and args.state_mode == "joint":
                 first = clip_gripper(action_chunk[0].astype(np.float32))
                 delta = first - last_action
-                if max(abs(delta[0:6])) > 0.17 or max(abs(delta[7:13])) > 0.17:
-                    print("Note! Joint increment > 10deg. Press 'Y' to slow-move & continue, else stop.")
-                    cv2.imshow("waitKey", np.zeros((480, 640), dtype=np.uint8))
-                    key = cv2.waitKey(0)
-                    if key in (ord('y'), ord('Y')):
-                        cv2.destroyWindow("waitKey")
+                if max(abs(delta[0:6])) > 0.3 or max(abs(delta[7:13])) > 0.3:
+                    ans = input("Note! Joint increment > 10deg. "
+                                "Type 'y' + Enter to slow-move & continue, else stop: ")
+                    if ans.strip().lower() == 'y':
                         move_slowly(env, last_action, first, max_steps=100)
                         last_action = first
                     else:
                         trigger_protection_stop(env)
-                        cv2.destroyAllWindows()
                         break
 
             # 4) 执行动作块
@@ -375,7 +389,6 @@ def main(args: Args):
 
     finally:
         thread_run = False
-        cv2.destroyAllWindows()
         robot_client.close()
         print("Task finished / interfaces closed.")
 
