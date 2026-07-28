@@ -119,13 +119,9 @@ img_list = np.array([np.zeros((480, 640, 3)), np.zeros((480, 640, 3)), np.zeros(
 def run_thread_cam(rs_cam, which_cam):
     encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), 50]
     while 1:
-        if which_cam == 1 or which_cam == 2:
-            image_cam, _ = rs_cam.read()
-            image_cam = image_cam[:, :, ::-1]
-        elif which_cam == 0:
-            image_top_src, _ = rs_cam.read()
-            image_top_src = image_top_src[150:420, 220:480, ::-1]
-            image_cam = cv2.resize(image_top_src, (640, 480))
+        
+        image_cam, _ = rs_cam.read()
+        image_cam = image_cam[:, :, ::-1]
 
         img_list[which_cam] = image_cam
         _, image_ = cv2.imencode('.jpg', image_cam, encode_param)

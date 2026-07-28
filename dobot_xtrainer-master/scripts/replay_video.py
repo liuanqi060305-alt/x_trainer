@@ -11,7 +11,7 @@ import argparse
 import cv2
 import numpy as np
 
-DEFAULT_DIR = "/home/iml/guisen/dobot_xtrainer/datasets/plug_and_unplug_task/collect_data_scene1/20260719142708"
+DEFAULT_DIR = "/home/iml/guisen/dobot_xtrainer/datasets/my_task_rollout/collect_data/20260729002310"
 CAMS = ["topImg", "leftImg", "rightImg"]  # 拼接顺序：上 / 左 / 右
 W, H = 640, 480
 

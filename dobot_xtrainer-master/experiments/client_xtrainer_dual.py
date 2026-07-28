@@ -21,7 +21,8 @@ state_mode:
 import sys
 import os
 from dataclasses import dataclass
-from typing import Any, Dict, Literal
+from pathlib import Path
+from typing import Any, Dict, Literal, Optional, Tuple
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.append(BASE_DIR)
@@ -42,6 +43,10 @@ from scripts.manipulate_utils import load_ini_data_camera, load_ini_data_hands
 
 from openpi_client import image_tools
 from openpi_client import websocket_client_policy
+
+from experiments.rollout_recorder import RolloutRecorder, apply_gripper_from_action
+from experiments import rollout_control
+from experiments.rollout_control import CommandListener
 
 
 # =========================
@@ -69,8 +74,8 @@ class Args:
     show_img: bool = True
 
     # 动作块执行：每个 chunk 只执行前 exe_chunk 帧（0 表示整块执行）
-    exe_chunk: int = 50
-    control_hz: float = 30.0
+    exe_chunk: int = 25
+    control_hz: float = 25.0
     num_steps: int = 9000
 
     # 是否启用大关节增量时的人工确认（run_inference.py 原有行为）
@@ -80,6 +85,18 @@ class Args:
     # check_safety，不改动采集/其他脚本。默认 42 与 run_inference.py 一致。
     left_z_min: float = 30.0
     right_z_min: float = 30.0
+
+    # ---- VLA rollout 录制（见 docs/vla_rollout数据采集.md）----
+    # 开启后按操作员命令分段录制：r=复位并开始, s=成功结束, f=失败结束, q=退出。
+    record: bool = False
+    save_data_path: str = str(Path(__file__).parent.parent.parent) + "/datasets/"
+    project_name: str = "vla_rollout"
+    # 队列容量按实测定：单张 jpg 约 2.1ms，单 writer 线程即可支撑 ~50 帧/s > 30Hz。
+    # 32 帧 ≈ 88MB 图像积压；不要设大，深队列只会把故障掩盖成 RSS 膨胀。
+    record_queue_size: int = 32
+    writer_threads: int = 2
+    # 首帧关节增量阈值（rad）。录制模式下超过即判失败并停机，见下方 execute 逻辑。
+    large_delta_rad: float = 0.4
 
 
 # 维度/索引常量（14 维双臂）
@@ -108,19 +125,29 @@ image_left, image_right, image_top, thread_run = None, None, None, None
 
 
 def run_thread_cam(rs_cam, which_cam):
+    """三路相机后台取流。
+
+    存入全局的是**连续数组**（np.ascontiguousarray），不是 `[:, :, ::-1]` 的 view。
+    两个原因（见 docs/vla_rollout数据采集.md §3.4）：
+    1. `np.asanyarray(color_frame.get_data())` 可能直接包住 librealsense 的帧缓冲，
+       切片只产生 view。左相机 flip=False 时没有 cv2.rotate 的隐式拷贝，
+       retained view 会别名一块被驱动回收复用的内存。
+    2. 录制时主循环要按帧快照，拷非连续 view 三路要 2.3ms；先转连续后只需 0.07ms。
+    注意：图像视野保持原样（不裁剪），已核实与当前训练数据一致。
+    """
     global image_left, image_right, image_top, thread_run
     if which_cam == 1:
         while thread_run:
             img, _ = rs_cam.read()
-            image_left = img[:, :, ::-1]
+            image_left = np.ascontiguousarray(img[:, :, ::-1])
     elif which_cam == 2:
         while thread_run:
             img, _ = rs_cam.read()
-            image_right = img[:, :, ::-1]
+            image_right = np.ascontiguousarray(img[:, :, ::-1])
     elif which_cam == 0:
         while thread_run:
             img_src, _ = rs_cam.read()
-            image_top = img_src[:, :, ::-1]  # top 相机
+            image_top = np.ascontiguousarray(img_src[:, :, ::-1])  # top 相机
     else:
         print("Camera index error!")
 
@@ -251,11 +278,21 @@ def move_slowly(env: RobotEnv, start: np.ndarray, goal: np.ndarray, step_rad: fl
 # 5. 动作块执行
 # =========================
 def execute_action_chunk(env: RobotEnv, args: Args, action_chunk: np.ndarray,
-                         last_action: np.ndarray) -> np.ndarray:
-    """逐帧执行动作块，返回最后一次下发的 action。
+                         last_action: np.ndarray, obs: Dict[str, Any],
+                         recorder: Optional[RolloutRecorder] = None,
+                         listener: Optional[CommandListener] = None,
+                         ) -> Tuple[np.ndarray, Dict[str, Any], Optional[str]]:
+    """逐帧执行动作块。
 
     action_chunk: shape=(action_horizon, 14)。只执行前 exe_chunk 帧。
     本版本仅支持关节空间 action；eef action 下发未实现。
+
+    obs 是「施加本帧 action 之前」的机械臂观测，跨帧、跨 chunk 传递。
+    返回 (last_action, obs, stop_cmd)：stop_cmd 非 None 表示需要在 chunk 中途终止
+    （操作员按了 s/f/q，或 writer 线程故障）。
+
+    录制的时序必须是「先存后 step」：存 (obs_t, action_t) 再下发 action_t，
+    这样 control[t] ≈ joint_positions[t+1]，与采集侧 run_control.py:458-462 一致。
     """
     if args.state_mode == "eef":
         # TODO: 若模型 action 输出为末端位姿(eef)，需要以下二选一：
@@ -271,6 +308,16 @@ def execute_action_chunk(env: RobotEnv, args: Args, action_chunk: np.ndarray,
     for i, action in enumerate(action_chunk):
         if args.exe_chunk != 0 and i >= args.exe_chunk:
             break
+
+        # 逐帧轮询：否则操作员按键后还会跑完剩余 chunk（50 帧 @30Hz ≈ 1.67s 多余运动）
+        if listener is not None:
+            cmd = listener.peek()
+            if cmd in (rollout_control.CMD_SUCCESS, rollout_control.CMD_FAIL,
+                       rollout_control.CMD_QUIT):
+                return last_action, obs, cmd
+        if recorder is not None and recorder.writer_failed:
+            return last_action, obs, "writer_failed"
+
         step_t0 = time.perf_counter()
 
         action = clip_gripper(np.asarray(action, dtype=np.float32).reshape(-1))
@@ -281,7 +328,16 @@ def execute_action_chunk(env: RobotEnv, args: Args, action_chunk: np.ndarray,
             trigger_protection_stop(env)
             raise RuntimeError("Safety protection triggered, stopping.")
 
-        env.step(action, np.array([1, 1]))
+        # 先存：obs 此刻仍是施加 action 之前的状态
+        if recorder is not None and recorder.recording:
+            if image_top is None or image_left is None or image_right is None:
+                raise RuntimeError("Camera frames not ready yet")
+            recorder.add_frame(obs, action, (image_top, image_left, image_right))
+
+        # 后 step：env.step 内部已含 get_obs，返回值直接白拿，不额外增加 RPC
+        obs = env.step(action, np.array([1, 1]))
+        # 读回的夹爪恒为 1.0，用下发值覆写（与 run_control.py:461-462 一致）
+        apply_gripper_from_action(obs, action)
         last_action = action
 
         elapsed = time.perf_counter() - step_t0
@@ -289,7 +345,7 @@ def execute_action_chunk(env: RobotEnv, args: Args, action_chunk: np.ndarray,
         if sleep_time > 0:
             time.sleep(sleep_time)
 
-    return last_action
+    return last_action, obs, None
 
 
 # =========================
@@ -318,6 +374,17 @@ def reset_to_start(env: RobotEnv):
 # =========================
 # 7. 主循环
 # =========================
+def fresh_obs(env: RobotEnv, last_action: np.ndarray) -> Dict[str, Any]:
+    """读一次真实观测，并把最后下发的夹爪值写进 6/13 位。
+
+    机器人读回的夹爪恒为 1.0，而复位后实际下发的是 deg2rad(57)≈0.9948，
+    直接用原始 obs 会让 episode 第 0 帧的夹爪维与 control 不一致。
+    """
+    obs = env.get_obs()
+    apply_gripper_from_action(obs, last_action)
+    return obs
+
+
 def main(args: Args):
     global thread_run
 
@@ -331,6 +398,23 @@ def main(args: Args):
     env.set_do_status([2, 0])
     env.set_do_status([3, 0])
     print("robot init success...")
+
+    # 录制相关初始化（不开录时全部为 None，行为与改造前一致）
+    recorder: Optional[RolloutRecorder] = None
+    listener: Optional[CommandListener] = None
+    if args.record:
+        save_dir = os.path.join(args.save_data_path, args.project_name, "collect_data")
+        recorder = RolloutRecorder(save_dir, queue_size=args.record_queue_size,
+                                   writer_threads=args.writer_threads)
+        listener = CommandListener()
+        listener.start()
+        if args.confirm_large_delta:
+            # 阻塞式 input() 会和监听线程抢同一个 stdin
+            print("[rollout] 录制模式：已自动关闭 confirm_large_delta（避免与命令监听抢 stdin）。"
+                  f"首帧关节增量 > {args.large_delta_rad} rad 将判为失败并停机。")
+            args.confirm_large_delta = False
+        print(f"[rollout] 数据将写入 {save_dir}")
+        print(rollout_control.HELP_TEXT)
 
     reset_to_start(env)
     print("reset to start pose done.")
@@ -349,11 +433,56 @@ def main(args: Args):
     last_action = np.asarray(obs0["joint_positions"], dtype=np.float32)
     last_action[LEFT_GRIPPER_IDX] = 1.0
     last_action[RIGHT_GRIPPER_IDX] = 1.0
+    obs = fresh_obs(env, last_action)
 
     t = 0
-    print("The robot begins to perform tasks autonomously...")
+    quit_requested = False
+    if args.record:
+        print("[rollout] 等待命令：按 r + 回车 开始第一条 episode。")
+    else:
+        print("The robot begins to perform tasks autonomously...")
     try:
-        while t < args.num_steps:
+        while t < args.num_steps and not quit_requested:
+            # ---- 录制模式：处理操作员命令，未开录时空转等待 ----
+            if recorder is not None:
+                cmd = listener.take()
+                if cmd == rollout_control.CMD_START:
+                    if recorder.recording:
+                        print("[rollout] 已在录制中，忽略 r（请先 s/f 结束当前 episode）")
+                    else:
+                        # 复位期间不录：move_slowly 的插值帧不属于策略轨迹，
+                        # 且操作员此时正在摆放工件
+                        print("[rollout] 复位到初始位姿...")
+                        reset_to_start(env)
+                        last_action = np.asarray(env.get_obs()["joint_positions"],
+                                                 dtype=np.float32)
+                        last_action[LEFT_GRIPPER_IDX] = 1.0
+                        last_action[RIGHT_GRIPPER_IDX] = 1.0
+                        obs = fresh_obs(env, last_action)
+                        recorder.start_episode()
+                elif cmd in (rollout_control.CMD_SUCCESS, rollout_control.CMD_FAIL):
+                    if recorder.recording:
+                        recorder.end_episode(success=(cmd == rollout_control.CMD_SUCCESS),
+                                             reason="operator")
+                        print("[rollout] 按 r 开始下一条，或 q 退出。")
+                    else:
+                        print("[rollout] 当前没有进行中的 episode，忽略")
+                    continue
+                elif cmd == rollout_control.CMD_QUIT:
+                    if recorder.recording:
+                        recorder.end_episode(success=False, reason="operator_quit")
+                    quit_requested = True
+                    continue
+
+                if not recorder.recording:
+                    # 未开录：不推理不下发，避免在操作员摆放工件时机械臂乱动
+                    if listener.eof:
+                        raise RuntimeError(
+                            "录制模式需要交互式 stdin，但 stdin 已关闭。"
+                            "请在终端前台运行，或不加 --record。")
+                    time.sleep(0.05)
+                    continue
+
             loop_t0 = time.perf_counter()
 
             # 1) 构造观测
@@ -366,28 +495,61 @@ def main(args: Args):
             action_chunk = np.asarray(result["actions"])
             print(f"Step {t} | action_chunk shape: {action_chunk.shape}")
 
-            # 3) 首帧大增量确认（可选，防止开环第一帧跳变）
-            if args.confirm_large_delta and args.state_mode == "joint":
+            # 3) 首帧大增量保护
+            if args.state_mode == "joint":
                 first = clip_gripper(action_chunk[0].astype(np.float32))
                 delta = first - last_action
-                if max(abs(delta[0:6])) > 0.3 or max(abs(delta[7:13])) > 0.3:
+                too_big = (max(abs(delta[0:6])) > args.large_delta_rad
+                           or max(abs(delta[7:13])) > args.large_delta_rad)
+                if too_big and args.confirm_large_delta:
                     ans = input("Note! Joint increment > 10deg. "
                                 "Type 'y' + Enter to slow-move & continue, else stop: ")
                     if ans.strip().lower() == 'y':
                         move_slowly(env, last_action, first, max_steps=100)
                         last_action = first
+                        obs = fresh_obs(env, last_action)
                     else:
                         trigger_protection_stop(env)
                         break
+                elif too_big:
+                    # 录制模式下 confirm_large_delta 已关闭。关掉的只是弹窗，
+                    # 而 check_safety 查不到步进增量，直接执行会让这一跳在单帧内完成。
+                    print(f"[rollout][WARN] 首帧关节增量 > {args.large_delta_rad} rad，"
+                          "判为失败并停机")
+                    trigger_protection_stop(env)
+                    if recorder is not None and recorder.recording:
+                        recorder.end_episode(success=False, reason="large_delta")
+                    break
 
             # 4) 执行动作块
-            last_action = execute_action_chunk(env, args, action_chunk, last_action)
+            last_action, obs, stop_cmd = execute_action_chunk(
+                env, args, action_chunk, last_action, obs, recorder, listener)
+
+            if stop_cmd is not None and recorder is not None:
+                if stop_cmd == "writer_failed":
+                    trigger_protection_stop(env)
+                    if recorder.recording:
+                        recorder.end_episode(success=False, reason="writer_failed")
+                    raise RuntimeError(
+                        f"录制写盘故障，已停机: {recorder.writer_error!r}")
+                # s/f/q 在 chunk 中途生效，交回循环顶部统一处理
+                continue
 
             loop_ms = (time.perf_counter() - loop_t0) * 1000.0
             print(f"Step {t} finished, loop time: {loop_ms:.1f} ms")
             t += 1
 
     finally:
+        # 顺序要紧：先收尾 episode（内部排空队列 → 截断残帧 → 原子写 meta.json），
+        # 再停 writer 线程，最后才关相机与 ZMQ。否则队列里的帧会随进程退出而丢失，
+        # 留下 obs 与图像数量不等的残帧 episode。
+        if recorder is not None:
+            try:
+                if recorder.recording:
+                    print("[rollout] 异常/中断退出，当前 episode 标记为 aborted(失败)")
+                    recorder.end_episode(success=False, reason="aborted")
+            finally:
+                recorder.close()
         thread_run = False
         robot_client.close()
         print("Task finished / interfaces closed.")
