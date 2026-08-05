@@ -41,6 +41,7 @@ class Args:
     with_follower: bool = False   # 连从手服务端（只读，不动）
     drive: bool = False           # 真机低速跟随（需 --with-follower）
     unlock: bool = False          # 档位1：先松开主手扭矩，好让人徒手掰动主手验证读数是活的
+    button_test: bool = False     # 黄按钮测试：启动监听线程，短按黄按钮验证解锁/锁定切换
     align_threshold_rad: float = 0.1
     control_hz: float = 10.0
     robot_port: int = 6001
@@ -80,22 +81,33 @@ def run_read_only(teleop: TeleopAdapter, unlock: bool = False):
             print("[selftest-1] 已恢复锁定主手扭矩")
 
 
-def run_with_follower(teleop: TeleopAdapter, env, args: Args):
-    """档位2：连从手（只读），打印主从对齐差值。从手不动。"""
+def run_with_follower(teleop: TeleopAdapter, env, args: Args, unlock: bool = False):
+    """档位2：连从手（只读），打印主从对齐差值。从手不动。
+
+    unlock=True 松开主手扭矩，好让操作员摆动主手去贴近从手姿态，观察差值下降到门限内。
+    退出恢复锁定。从手全程只读不下发。
+    """
     print("[selftest-2] 连从手（只读，不下发）。打印主从最大关节差。Ctrl-C 停止。")
+    if unlock:
+        teleop.unlock()
+        print("[selftest-2] 已松开主手扭矩，请缓慢摆动主手贴近从手姿态，观察差值降到门限内。")
     try:
         while True:
             follower = np.asarray(env.get_obs()["joint_positions"], dtype=np.float32)
             leader = teleop.read_action()
             diff = np.abs(leader[_ARM_JOINT_IDX] - follower[_ARM_JOINT_IDX])
             delta = float(diff.max())
-            flag = "✓达标" if delta < args.align_threshold_rad else "…未达标"
+            flag = "✓✓✓ 达标!" if delta < args.align_threshold_rad else "…未达标"
             worst = _ARM_JOINT_IDX[int(diff.argmax())]
             print(f"主从最大关节差 {delta:.3f} rad @joint[{worst}] "
                   f"(门限 {args.align_threshold_rad}) {flag}")
             time.sleep(0.2)
     except KeyboardInterrupt:
         print("\n[selftest-2] 结束")
+    finally:
+        if unlock:
+            teleop.lock()
+            print("[selftest-2] 已恢复锁定主手扭矩")
 
 
 def run_drive(teleop: TeleopAdapter, env, args: Args):
@@ -146,14 +158,39 @@ def run_drive(teleop: TeleopAdapter, env, args: Args):
         print("\n[selftest-3] 跟随结束，已锁主手")
 
 
+def run_button_test(teleop: TeleopAdapter):
+    """黄按钮测试：监听已在 TeleopAdapter 内启动，这里持续打印锁定状态。
+
+    短按黄按钮应看到该手 锁定<->解锁 翻转，且解锁后能徒手掰动、锁定后掰不动。
+    这是"黄按钮在接管脚本里生效"的核心验证。Ctrl-C 停止。
+    """
+    print("[button-test] 黄按钮监听已启动。请短按左/右黄按钮，观察锁定状态翻转。")
+    print("[button-test] 解锁后试着掰主手（应能动），再短按锁定（应掰不动）。Ctrl-C 停止。")
+    try:
+        while True:
+            l, r = teleop.is_locked()
+            print(f"扭矩状态  左={'锁定' if l else '解锁'}  右={'锁定' if r else '解锁'}")
+            time.sleep(0.3)
+    except KeyboardInterrupt:
+        print("\n[button-test] 结束")
+    finally:
+        teleop.lock()
+        print("[button-test] 已恢复锁定双手")
+
+
 def main(args: Args):
     if args.drive and not args.with_follower:
         print("[selftest] --drive 需要 --with-follower")
         return
 
     print("[selftest] 连接 leader arm...")
-    teleop = TeleopAdapter()
+    # 黄按钮测试需要监听线程；其余档位保持原行为（不自动切扭矩）
+    teleop = TeleopAdapter(enable_button_monitor=args.button_test)
     print("[selftest] leader arm 连接成功")
+
+    if args.button_test:
+        run_button_test(teleop)
+        return
 
     if not args.with_follower:
         run_read_only(teleop, unlock=args.unlock)
@@ -171,7 +208,7 @@ def main(args: Args):
         if args.drive:
             run_drive(teleop, env, args)
         else:
-            run_with_follower(teleop, env, args)
+            run_with_follower(teleop, env, args, unlock=args.unlock)
     finally:
         try:
             teleop.lock()

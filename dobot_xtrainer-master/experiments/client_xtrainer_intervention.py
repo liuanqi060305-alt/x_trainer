@@ -185,13 +185,14 @@ class InterventionRuntime:
         self._send(safe)
 
     def _step_handoff(self) -> None:
-        """HANDOFF_BACK：锁主手 → 清队列 → settle 保持 → 读新 obs → 重新推理 → 回 VLA。
+        """HANDOFF_BACK：清队列 → settle 保持 → 读新 obs → 重新推理 → 回 VLA。
 
         阶段2 的最小可用版本；完整 7 步交还在阶段4 细化。
+        主手扭矩不由程序控制：交还前操作员应已用黄按钮锁定主手（否则松开的主手会垮）。
+        提示操作员在按 g 前先锁主手。
         """
-        print("[HANDOFF] 开始安全交还")
-        self.teleop.lock()                    # 1) 锁主手扭矩，防止交还后主手被碰
-        dropped = self.vla.clear_action_queue()  # 2) 清空接管前的旧动作
+        print("[HANDOFF] 开始安全交还（请确认已用黄按钮锁定主手）")
+        dropped = self.vla.clear_action_queue()  # 1) 清空接管前的旧动作
         self.vla.invalidate_pending()         # 过期结果失效（本项目 no-op）
         if self.args.reset_vla_history_after_intervention:
             self.vla.reset_history_if_supported()  # 3) 本项目 no-op
@@ -218,15 +219,19 @@ class InterventionRuntime:
 
     # ---------- 接管请求处理 ----------
     def _maybe_enter_intervention(self) -> bool:
-        """VLA_CONTROL 下检测到 i：清队列、松主手、进 HUMAN_ALIGN。返回是否已切换。"""
+        """VLA_CONTROL 下检测到 i：清队列、进 HUMAN_ALIGN。返回是否已切换。
+
+        不由程序解锁主手 —— 扭矩由操作员用黄按钮控制（短按解锁）。从手在
+        HUMAN_ALIGN 期间由 _step_align 保持不动，绝不追主手（插销已卡住不能乱走）。
+        """
         if self.mgr.peek() != im.CMD_INTERVENE:
             return False
         self.mgr.take()
         iid = self.mgr.begin_intervention()
         dropped = self.vla.clear_action_queue()   # 立即停 VLA：清掉剩余 chunk
-        self.teleop.unlock()                       # 松主手，让操作员徒手摆到对齐
         self.sm.transition_to(ControlMode.HUMAN_ALIGN)
-        print(f"[VLA->ALIGN] 接管请求 id={iid}，丢弃剩余 VLA 动作 {dropped} 帧，请摆主手对齐后按 c")
+        print(f"[VLA->ALIGN] 接管请求 id={iid}，丢弃剩余 VLA 动作 {dropped} 帧")
+        print("[VLA->ALIGN] 请短按黄按钮解锁主手 → 握主手对齐从手 → 短按黄按钮锁定 → 按 c 确认")
         return True
 
     def _handle_global_command(self, cmd: str) -> bool:
@@ -260,17 +265,17 @@ class InterventionRuntime:
             if mode == ControlMode.HUMAN_CONTROL:
                 self.sm.transition_to(ControlMode.HANDOFF_BACK)
             elif mode == ControlMode.HUMAN_ALIGN:
-                # 对齐中放弃接管：锁主手，回 VLA
-                self.teleop.lock()
+                # 对齐中放弃接管：回 VLA。主手扭矩由操作员黄按钮管，程序不碰。
                 self.mgr.end_intervention()
                 self.sm.transition_to(ControlMode.VLA_CONTROL)
-                print("[ALIGN->VLA] 放弃接管")
+                print("[ALIGN->VLA] 放弃接管（请确认主手已锁定）")
 
     # ---------- 主循环 ----------
     def run(self) -> None:
         print(im.HELP_TEXT)
         print(f"[intervention] 初始状态 {self.sm.mode.name}，control_hz={self.args.control_hz}")
-        self.teleop.lock()  # 起始 VLA 控制，主手锁死
+        print("[intervention] 主手扭矩由黄按钮控制（短按解锁/再短按锁定）。")
+        print("[intervention] 开始前请确认主手处于【锁定】状态（VLA 控制期主手不应被碰动）。")
 
         t = 0
         while t < self.args.num_steps and not self.sm.is_terminal():
@@ -321,8 +326,8 @@ def main(args: Args):
     vla = VLAAdapter(uri=uri, port=args.port, api_key=args.api_key)
     print("policy server connected.")
 
-    teleop = TeleopAdapter()
-    print("leader arm (teleop) connected.")
+    teleop = TeleopAdapter(enable_button_monitor=True)
+    print("leader arm (teleop) connected. 黄按钮监听已启动（短按解锁/锁定主手）。")
 
     safety = SafetyFilter(env, args)
     mgr = InterventionManager(debounce_ms=args.key_debounce_ms)
