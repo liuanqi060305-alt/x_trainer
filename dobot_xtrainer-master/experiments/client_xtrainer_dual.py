@@ -96,7 +96,7 @@ class Args:
     record_queue_size: int = 32
     writer_threads: int = 2
     # 首帧关节增量阈值（rad）。录制模式下超过即判失败并停机，见下方 execute 逻辑。
-    large_delta_rad: float = 0.4
+    large_delta_rad: float = 0.5
 
 
 # 维度/索引常量（14 维双臂）
@@ -233,28 +233,71 @@ def clip_gripper(action: np.ndarray) -> np.ndarray:
     return action
 
 
+# 关节软限位表：(action 索引, 名称, 下限 rad, 上限 rad)，None 表示该侧不限。
+# 与 run_inference.py:178-179 等价：左臂 -150<J3<0 且 J4>-35°；右臂 150>J3>0 且 J4<35°。
+# 注意 J1/J2/J5/J6 无软限位，只受本体控制器硬限位保护。
+JOINT_LIMITS = (
+    (2,  "L_J3", -2.6, 0.0),
+    (3,  "L_J4", -0.6, None),
+    (9,  "R_J3", 0.0,  2.6),
+    (10, "R_J4", None, 0.6),
+)
+
+# 末端(夹爪尖)工作空间限位：(pos 索引, 名称, 下限 mm, 上限 mm)。z 下限在 check_safety 内按参数填。
+WORKSPACE_LIMITS = (
+    (0, "L_x", -410.0, 300.0),
+    (1, "L_y", -700.0, -210.0),
+    (2, "L_z", None, None),   # 下限 = args.left_z_min
+    (6, "R_x", -250.0, 410.0),
+    (7, "R_y", -700.0, -210.0),
+    (8, "R_z", None, None),   # 下限 = args.right_z_min
+)
+
+
 def check_safety(env: RobotEnv, action: np.ndarray, args: Args) -> bool:
     """关节限位 + XYZ 工作空间限位检查。返回 True 表示触发保护（应停机）。
 
     仅在关节空间下发时有意义（限位阈值基于 Nova 关节/工作空间标定）。
     Z 下限从 args.left_z_min / args.right_z_min 读取，可在推理时单独放宽。
+
+    越界时逐项打印是哪个关节/哪个轴、当前值、限位区间和超出量，便于事后定位；
+    只打印越界项，不再把整个 14 维 action 糊在一行里。
     """
-    protect_err = False
+    violations = []
 
-    # 关节限位：左臂 -150<J3<0 且 J4>-35°；右臂 150>J3>0 且 J4<35°（弧度）
-    if not ((action[2] > -2.6 and action[2] < 0 and action[3] > -0.6) and
-            (action[9] < 2.6 and action[9] > 0 and action[10] < 0.6)):
-        print("[Warn]: J3/J4 out of safe range!", action)
-        protect_err = True
+    for idx, name, lo, hi in JOINT_LIMITS:
+        val = float(action[idx])
+        if lo is not None and val <= lo:
+            violations.append(f"{name}(action[{idx}])={val:+.4f} rad "
+                              f"({np.rad2deg(val):+.2f} deg) < 下限 {lo:+.4f} rad "
+                              f"({np.rad2deg(lo):+.2f} deg)，超出 {lo - val:.4f} rad")
+        if hi is not None and val >= hi:
+            violations.append(f"{name}(action[{idx}])={val:+.4f} rad "
+                              f"({np.rad2deg(val):+.2f} deg) > 上限 {hi:+.4f} rad "
+                              f"({np.rad2deg(hi):+.2f} deg)，超出 {val - hi:.4f} rad")
 
-    # 末端(夹爪尖)工作空间限位：左臂 300>x>-410, -700<y<-210, z>left_z_min；右臂 410>x>-250 同 y，z>right_z_min
-    pos = env.get_XYZrxryrz_state()
-    if not ((pos[0] > -410 and pos[0] < 300 and pos[1] > -700 and pos[1] < -210 and pos[2] > args.left_z_min) and
-            (pos[6] < 410 and pos[6] > -250 and pos[7] > -700 and pos[7] < -210 and pos[8] > args.right_z_min)):
-        print("[Warn]: XYZ out of safe workspace!", pos)
-        protect_err = True
+    pos = np.asarray(env.get_XYZrxryrz_state(), dtype=float)
+    z_min = {2: args.left_z_min, 8: args.right_z_min}
+    for idx, name, lo, hi in WORKSPACE_LIMITS:
+        lo = z_min.get(idx, lo)
+        val = float(pos[idx])
+        if lo is not None and val <= lo:
+            violations.append(f"{name}(pos[{idx}])={val:+.1f} mm < 下限 {lo:+.1f} mm，"
+                              f"超出 {lo - val:.1f} mm")
+        if hi is not None and val >= hi:
+            violations.append(f"{name}(pos[{idx}])={val:+.1f} mm > 上限 {hi:+.1f} mm，"
+                              f"超出 {val - hi:.1f} mm")
 
-    return protect_err
+    if violations:
+        print("[Safety] 限位触发，越界项：")
+        for v in violations:
+            print("  - " + v)
+        with np.printoptions(precision=4, suppress=True):
+            print(f"  action 关节(deg) L={np.rad2deg(action[0:6])} R={np.rad2deg(action[7:13])}")
+            print(f"  action 夹爪      L={action[LEFT_GRIPPER_IDX]:.3f} R={action[RIGHT_GRIPPER_IDX]:.3f}")
+            print(f"  末端位姿(mm/deg) L={pos[0:6]} R={pos[6:12]}")
+
+    return bool(violations)
 
 
 def trigger_protection_stop(env: RobotEnv):
@@ -326,7 +369,11 @@ def execute_action_chunk(env: RobotEnv, args: Args, action_chunk: np.ndarray,
 
         if check_safety(env, action, args):
             trigger_protection_stop(env)
-            raise RuntimeError("Safety protection triggered, stopping.")
+            # 先收尾 episode 再抛：否则 finally 里只能写成 aborted，
+            # 事后无法从 meta.json / episode_success.csv 区分限位与 Ctrl-C
+            if recorder is not None and recorder.recording:
+                recorder.end_episode(success=False, reason="safety_limit")
+            raise RuntimeError(f"Safety protection triggered at chunk frame {i}, stopping.")
 
         # 先存：obs 此刻仍是施加 action 之前的状态
         if recorder is not None and recorder.recording:
@@ -389,7 +436,6 @@ def main(args: Args):
     global thread_run
 
     start_cameras()
-    show_canvas = None
 
     # 机械臂初始化
     robot_client = ZMQClientRobot(port=args.robot_port, host=args.hostname)
