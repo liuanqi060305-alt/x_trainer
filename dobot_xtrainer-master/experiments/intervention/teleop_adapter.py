@@ -62,6 +62,10 @@ class TeleopAdapter:
         self._leader_origin = None
         self._follower_origin = None
 
+        # 最近一次"双手都解锁"的时间戳（供 HUMAN_CONTROL 判断解锁后握稳再自动锚定）。
+        # 0 表示当前未处于"双手解锁"态。解锁会因重力垂一下，故锚定要等解锁+握稳之后。
+        self._both_unlocked_since = 0.0
+
         self._short_press_s = short_press_s
         self._stop_btn = threading.Event()
         self._btn_thread = None
@@ -138,6 +142,10 @@ class TeleopAdapter:
         target[RIGHT_GRIPPER_IDX] = leader_now[RIGHT_GRIPPER_IDX]
         return target.astype(np.float32)
 
+    def has_anchor(self) -> bool:
+        """是否已锚定起点。"""
+        return self._leader_origin is not None
+
     def clear_anchor(self) -> None:
         """清除起点锚定（交还/退出 HUMAN_CONTROL 时）。"""
         self._leader_origin = None
@@ -162,8 +170,24 @@ class TeleopAdapter:
             self._lock_state[i] = not self._lock_state[i]
             self._agent.set_torque(i, self._lock_state[i])
             locked = self._lock_state[i]
+            # 维护"双手都解锁"起始时间戳：刚变成双手解锁时记 now，任一手锁定则清 0
+            both_unlocked = (not self._lock_state[0]) and (not self._lock_state[1])
+            if both_unlocked and self._both_unlocked_since == 0.0:
+                self._both_unlocked_since = time.time()
+            elif not both_unlocked:
+                self._both_unlocked_since = 0.0
         hand = "左" if i == 0 else "右"
         print(f"[teleop] 黄按钮短按：{hand}主手 -> {'锁定' if locked else '解锁'}")
+
+    def unlocked_settled(self, settle_s: float) -> bool:
+        """双手已解锁且持续超过 settle_s 秒（解锁会因重力垂一下，等握稳再返回 True）。
+
+        供 HUMAN_CONTROL 判断"可以自动锚定起点了"：达标进遥操后，操作员短按黄按钮
+        解锁主手，本方法在解锁并稳定 settle_s 后返回 True，主脚本据此 anchor。
+        """
+        with self._state_lock:
+            since = self._both_unlocked_since
+        return since > 0.0 and (time.time() - since) >= settle_s
 
     def _button_loop(self):
         """后台读 ButtonA，短按松开时切换该手扭矩。逻辑对齐 run_control.py。"""

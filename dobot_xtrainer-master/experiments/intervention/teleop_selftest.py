@@ -133,9 +133,7 @@ def run_drive(teleop: TeleopAdapter, env, args: Args):
             locked = teleop.is_locked()
             both_locked = locked[0] and locked[1]
             if delta < args.align_threshold_rad and both_locked:
-                print(f"[selftest-3] 对齐达标 {delta:.3f} rad 且主手已锁定。")
-                print("[selftest-3] 3 秒后进入跟随 —— 请现在短按黄按钮【解锁】主手准备遥操作（Ctrl-C 取消）")
-                time.sleep(3.0)
+                print(f"[selftest-3] 对齐达标 {delta:.3f} rad 且主手已锁定，进入跟随准备。")
                 break
             status = "已锁定" if both_locked else "未锁定"
             print(f"[selftest-3] 对齐中 差={delta:.3f}（门限{args.align_threshold_rad}）主手{status}")
@@ -144,13 +142,25 @@ def run_drive(teleop: TeleopAdapter, env, args: Args):
         print("\n[selftest-3] 对齐阶段取消")
         return
 
-    # 增量映射：锚定起点 —— 主手当前位置记为 leader_origin，从手当前位置记为 follower_origin。
-    # 此后从手目标 = follower_origin + (主手当前 - leader_origin)，只跟随主手的相对运动。
-    # 进入瞬间增量为 0，从手零跳变；主从对齐残留偏差被起点差吸收，无需精确对齐。
+    # 新时序：解锁主手会因重力垂一下，故不在锁定态锚定。等操作员短按黄按钮解锁、握稳
+    # settle 秒后自动锚定起点（与主脚本 _step_human 一致）。锚定前从手保持不动。
+    settle_s = 0.5
+    print("[selftest-3] 请短按黄按钮【解锁】主手并握稳，系统将在解锁握稳后自动锚定起点。Ctrl-C 取消。")
+    follower_hold = np.asarray(env.get_obs()["joint_positions"], dtype=np.float32)
+    try:
+        while not teleop.unlocked_settled(settle_s):
+            env.step(follower_hold, FLAG_BOTH)   # 锚定前从手保持不动
+            time.sleep(dt)
+    except KeyboardInterrupt:
+        print("\n[selftest-3] 锚定前取消")
+        return
+
+    # 增量映射：锚定起点 —— 主手当前=leader_origin，从手当前=follower_origin。
+    # 此后从手目标 = follower_origin + (主手当前 - leader_origin)，只跟随相对运动，进入零跳变。
     follower_now = np.asarray(env.get_obs()["joint_positions"], dtype=np.float32)
     teleop.anchor(follower_now)
     last_action = follower_now.copy()
-    print(f"[selftest-3] 已锚定起点（增量映射）。follower_origin(关节)="
+    print(f"[selftest-3] 主手已解锁握稳，锚定起点（增量映射）。follower_origin(关节)="
           f"{_fmt(follower_now[_ARM_JOINT_IDX])}")
     print("[selftest-3] 开始低速跟随：从手只跟随主手的相对移动。")
     print("[selftest-3] 每帧打印：主手增量max | 本帧从手实际位移max（进入瞬间应≈0）。Ctrl-C 停止。")

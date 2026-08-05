@@ -174,10 +174,22 @@ class InterventionRuntime:
     def _step_human(self) -> None:
         """HUMAN_CONTROL 一步：增量映射读主手目标 → 过滤 → 下发。executed == human。
 
-        用增量映射（teleop.mapped_action）：从手目标 = 从手起点 + 主手相对起点的变化。
-        进入瞬间零跳变，从手只跟随主手的相对运动，主从对齐残留偏差被起点差吸收。
-        起点在 ALIGN->HUMAN 转换时由 teleop.anchor 锚定（见 _handle_state_command）。
+        锚定时机（真机关键）：解锁主手会因重力垂一下，故不在按 c 的锁定态锚定，而是
+        进入 HUMAN_CONTROL 后等操作员短按黄按钮解锁、并握稳 settle 时间，才自动 anchor。
+        锚定前从手保持不动。anchor 后用增量映射：从手目标 = 从手起点 + 主手相对起点变化，
+        进入瞬间零跳变，只跟随相对运动，对齐残留偏差被起点差吸收。
         """
+        # 尚未锚定：等"解锁且握稳"再自动锚定，其间从手保持不动
+        if not self.teleop.has_anchor():
+            if self.teleop.unlocked_settled(self.args.handoff_settle_ms / 1000.0):
+                follower = np.asarray(self.obs["joint_positions"], dtype=np.float32)
+                self.teleop.anchor(follower)
+                self.last_action = follower.copy()
+                print("[HUMAN] 已检测主手解锁并握稳，锚定起点，开始增量跟随")
+            else:
+                self._hold()   # 等待解锁握稳，从手不动
+            return
+
         try:
             target = self.teleop.mapped_action()
         except Exception as e:  # 遥操作失联：保持位姿，不重复最后指令（方案 §8）
@@ -264,13 +276,13 @@ class InterventionRuntime:
             follower = np.asarray(self.obs["joint_positions"], dtype=np.float32)
             delta = self.teleop.pose_delta_to(follower)
             if delta < self.args.align_threshold_rad:
-                # 对齐达标：锚定增量映射起点（主手当前=leader_origin, 从手当前=follower_origin）。
-                # 此后 _step_human 用 mapped_action 只跟随主手相对运动，进入零跳变。
-                self.teleop.anchor(follower)
+                # 对齐达标：只转态，不在此锚定。因为此刻主手是锁定态，解锁会因重力垂一下，
+                # 起点必须在解锁并握稳后再锚（见 _step_human），否则那一垂会被增量映射跟出去。
+                self.teleop.clear_anchor()
                 self.last_action = follower.copy()
                 self.sm.transition_to(ControlMode.HUMAN_CONTROL)
-                print(f"[ALIGN->HUMAN] 对齐达标 {delta:.3f} rad，已锚定起点，进入人工控制（增量映射）")
-                print("[ALIGN->HUMAN] 请短按黄按钮解锁主手，握着遥操作；完成后按 g 交还")
+                print(f"[ALIGN->HUMAN] 对齐达标 {delta:.3f} rad，进入人工控制")
+                print("[ALIGN->HUMAN] 请短按黄按钮【解锁】主手并握稳，系统会自动锚定起点后开始增量跟随；完成后按 g 交还")
             else:
                 print(f"[ALIGN] 未达标 {delta:.3f} rad >= {self.args.align_threshold_rad}，继续对齐")
         elif cmd == im.CMD_GIVE_BACK:
