@@ -240,18 +240,39 @@ class InterventionRuntime:
 
     # ---------- 接管请求处理 ----------
     def _maybe_enter_intervention(self) -> bool:
-        """VLA_CONTROL 下检测到 i：清队列、进 HUMAN_ALIGN。返回是否已切换。
+        """VLA_CONTROL 下检测到 i：立即停 VLA、清空所有旧动作、钉住当前位置，进 HUMAN_ALIGN。
 
-        不由程序解锁主手 —— 扭矩由操作员用黄按钮控制（短按解锁）。从手在
-        HUMAN_ALIGN 期间由 _step_align 保持不动，绝不追主手（插销已卡住不能乱走）。
+        阶段3 的清空要点（下发链路已确认无隐藏缓存）：
+          - 本地 VLA 动作队列：clear_action_queue() 清空 Python 队列。
+          - ZMQ 下发：REQ-REP 同步，send 后即 recv，管道无积压（robot_node.py:135-136）。
+          - Dobot ServoJ：send_data 不等回复但控制器无后续队列，执行完最后一帧即停。
+          - 异步推理旧结果：本项目推理同步阻塞、接管期暂停推理，无飞行结果（invalidate_pending 为 no-op）。
+        清空后**立即显式钉住当前实际位置**（不等下一周期），确保接管瞬间从手就停住，
+        而不是继续走完最后半帧 ServoJ 到接管前的旧目标。
+
+        不由程序解锁主手 —— 扭矩由操作员黄按钮控制。从手在 HUMAN_ALIGN 由 _step_align
+        保持不动，绝不追主手（插销已卡住不能乱走）。
         """
         if self.mgr.peek() != im.CMD_INTERVENE:
             return False
         self.mgr.take()
         iid = self.mgr.begin_intervention()
-        dropped = self.vla.clear_action_queue()   # 立即停 VLA：清掉剩余 chunk
+
+        # 1) 清空本地 VLA 动作队列
+        dropped = self.vla.clear_action_queue()
+        # 2) 使任何飞行中的旧推理结果失效（本项目 no-op，接口对齐文档 §10）
+        self.vla.invalidate_pending()
+        # 3) 立即钉住当前实际位置：读真实关节，用它覆盖 last_action 后 hold，
+        #    避免用"接管前最后一帧 VLA 目标"钉住（那可能还没走到、或正是插歪的位置）。
+        try:
+            cur = np.asarray(self.env.get_obs()["joint_positions"], dtype=np.float32)
+            self.last_action = cur.copy()
+            self._hold()
+        except Exception as e:
+            print(f"[VLA->ALIGN][WARN] 钉住当前位置失败，沿用 last_action: {e!r}")
+
         self.sm.transition_to(ControlMode.HUMAN_ALIGN)
-        print(f"[VLA->ALIGN] 接管请求 id={iid}，丢弃剩余 VLA 动作 {dropped} 帧")
+        print(f"[VLA->ALIGN] 接管请求 id={iid}，已停 VLA、丢弃剩余动作 {dropped} 帧、钉住当前位置")
         print("[VLA->ALIGN] 请短按黄按钮解锁主手 → 握主手对齐从手 → 短按黄按钮锁定 → 按 c 确认")
         return True
 
