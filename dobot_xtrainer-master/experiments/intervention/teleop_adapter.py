@@ -58,6 +58,10 @@ class TeleopAdapter:
         self._lock_state = [True, True]
         self._state_lock = threading.Lock()
 
+        # 增量映射起点（anchor 后置位）
+        self._leader_origin = None
+        self._follower_origin = None
+
         self._short_press_s = short_press_s
         self._stop_btn = threading.Event()
         self._btn_thread = None
@@ -97,13 +101,47 @@ class TeleopAdapter:
     def pose_delta_to(self, follower_joints: np.ndarray) -> float:
         """返回主手与从手当前关节的最大绝对差(rad)，仅比 12 个手臂关节，不含夹爪。
 
-        用于 HUMAN_ALIGN：差值 < align_threshold 才允许进 HUMAN_CONTROL，
-        避免主从姿态差大时切换瞬间从手猛跳。
+        用于 HUMAN_ALIGN：对齐只需大致到位（方向一致、差别不离谱），精确偏差由
+        增量映射的起点差吸收（见 anchor/mapped_action），不必压到很小。
         """
         leader = self.read_action()
         follower = np.asarray(follower_joints, dtype=np.float32).reshape(-1)
         diff = np.abs(leader[_ARM_JOINT_IDX] - follower[_ARM_JOINT_IDX])
         return float(diff.max())
+
+    # ---------- 增量映射（相对映射，遥操作核心）----------
+    def anchor(self, follower_origin: np.ndarray) -> None:
+        """锚定起点：记录主手当前位置为 leader_origin，传入的从手位置为 follower_origin。
+
+        进入 HUMAN_CONTROL 时调用一次。此后 mapped_action() 只把"主手相对 leader_origin
+        的变化量"叠加到 follower_origin 上。这样：
+          - 进入瞬间主手==leader_origin，增量为 0 → 从手目标==从手起点 → 零跳变；
+          - 主从的对齐残留偏差被起点差吸收，从手不再去追主手的绝对位置。
+        对齐因此只需大致到位。
+        """
+        self._leader_origin = self.read_action()
+        self._follower_origin = np.asarray(follower_origin, dtype=np.float32).reshape(-1).copy()
+
+    def mapped_action(self) -> np.ndarray:
+        """按增量映射返回从手目标：follower_origin + (leader_now - leader_origin)。
+
+        关节维做增量映射（相对运动）；夹爪维（6/13）用主手当前绝对值 —— 夹爪是开合
+        程度的直接对应，用绝对值抓取才准，不宜做增量（否则起点差会让夹不紧/顶太死）。
+        必须先 anchor()。
+        """
+        if getattr(self, "_leader_origin", None) is None:
+            raise RuntimeError("mapped_action 前必须先 anchor() 锚定起点")
+        leader_now = self.read_action()
+        target = self._follower_origin + (leader_now - self._leader_origin)
+        # 夹爪用绝对值（主手当前开合）
+        target[LEFT_GRIPPER_IDX] = leader_now[LEFT_GRIPPER_IDX]
+        target[RIGHT_GRIPPER_IDX] = leader_now[RIGHT_GRIPPER_IDX]
+        return target.astype(np.float32)
+
+    def clear_anchor(self) -> None:
+        """清除起点锚定（交还/退出 HUMAN_CONTROL 时）。"""
+        self._leader_origin = None
+        self._follower_origin = None
 
     # ---------- 黄按钮监听（复刻 run_control.button_monitor_realtime 的 ButtonA 短按切扭矩）----------
     def start_button_monitor(self):

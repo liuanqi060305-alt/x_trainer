@@ -42,7 +42,7 @@ class Args:
     drive: bool = False           # 真机低速跟随（需 --with-follower）
     unlock: bool = False          # 档位1：先松开主手扭矩，好让人徒手掰动主手验证读数是活的
     button_test: bool = False     # 黄按钮测试：启动监听线程，短按黄按钮验证解锁/锁定切换
-    align_threshold_rad: float = 0.1
+    align_threshold_rad: float = 0.45  # 真机实测徒手对齐到 0.1 不现实，放宽到 0.45rad(~26°)
     control_hz: float = 10.0
     robot_port: int = 6001
     hostname: str = "127.0.0.1"
@@ -111,51 +111,80 @@ def run_with_follower(teleop: TeleopAdapter, env, args: Args, unlock: bool = Fal
 
 
 def run_drive(teleop: TeleopAdapter, env, args: Args):
-    """档位3：对齐达标后从手低速跟随主手，走 SafetyFilter。⚠️ 真机运动。"""
+    """档位3：对齐达标后从手低速跟随主手，走 SafetyFilter。⚠️ 真机运动。
+
+    扭矩由黄按钮控制（本函数已启用监听）。对齐流程：
+      短按黄按钮解锁 → 握主手搬到对齐从手 → 短按黄按钮锁定 → 稳定达标后自动进跟随。
+    进入跟随前会检测到"主手已锁定且差值达标"，给 3 秒倒计时（这期间请再短按黄按钮
+    解锁主手，好开始遥操作），倒计时结束进入低速跟随。Ctrl-C 随时停止。
+    """
     from experiments.intervention.safety_filter import SafetyFilter
     safety = SafetyFilter(env, args)
     dt = 1.0 / args.control_hz
 
-    print("[selftest-3] ⚠️ 真机低速跟随。请先确认 launch_nodes 侧 SpeedFactor 已调低、手在急停旁。")
-    print("[selftest-3] 先松开主手扭矩，请把主手摆到与从手当前姿态一致...")
-    teleop.unlock()
+    print("[selftest-3] ⚠️ 真机低速跟随。手放急停旁。扭矩由黄按钮控制。")
+    print("[selftest-3] 步骤：短按黄按钮解锁 → 握主手对齐从手 → 短按黄按钮锁定 → 达标后倒计时进跟随")
 
-    # 对齐阶段：等主从差 < 门限
+    # 对齐阶段：等"主从差 < 门限 且 双手已锁定"（锁定=你搬到位并定住了）
     try:
         while True:
             follower = np.asarray(env.get_obs()["joint_positions"], dtype=np.float32)
             delta = teleop.pose_delta_to(follower)
-            if delta < args.align_threshold_rad:
-                print(f"[selftest-3] 对齐达标 {delta:.3f} rad，3 秒后开始低速跟随（Ctrl-C 取消）")
+            locked = teleop.is_locked()
+            both_locked = locked[0] and locked[1]
+            if delta < args.align_threshold_rad and both_locked:
+                print(f"[selftest-3] 对齐达标 {delta:.3f} rad 且主手已锁定。")
+                print("[selftest-3] 3 秒后进入跟随 —— 请现在短按黄按钮【解锁】主手准备遥操作（Ctrl-C 取消）")
                 time.sleep(3.0)
                 break
-            print(f"[selftest-3] 对齐中，主从差 {delta:.3f} >= {args.align_threshold_rad}")
+            status = "已锁定" if both_locked else "未锁定"
+            print(f"[selftest-3] 对齐中 差={delta:.3f}（门限{args.align_threshold_rad}）主手{status}")
             time.sleep(0.3)
     except KeyboardInterrupt:
-        teleop.lock()
-        print("\n[selftest-3] 对齐阶段取消，已锁主手")
+        print("\n[selftest-3] 对齐阶段取消")
         return
 
-    # 跟随阶段：last_action 从对齐时从手姿态起步
-    last_action = np.asarray(env.get_obs()["joint_positions"], dtype=np.float32)
-    print("[selftest-3] 开始低速跟随。缓慢移动主手，从手应平滑跟随。Ctrl-C 停止。")
+    # 增量映射：锚定起点 —— 主手当前位置记为 leader_origin，从手当前位置记为 follower_origin。
+    # 此后从手目标 = follower_origin + (主手当前 - leader_origin)，只跟随主手的相对运动。
+    # 进入瞬间增量为 0，从手零跳变；主从对齐残留偏差被起点差吸收，无需精确对齐。
+    follower_now = np.asarray(env.get_obs()["joint_positions"], dtype=np.float32)
+    teleop.anchor(follower_now)
+    last_action = follower_now.copy()
+    print(f"[selftest-3] 已锚定起点（增量映射）。follower_origin(关节)="
+          f"{_fmt(follower_now[_ARM_JOINT_IDX])}")
+    print("[selftest-3] 开始低速跟随：从手只跟随主手的相对移动。")
+    print("[selftest-3] 每帧打印：主手增量max | 本帧从手实际位移max（进入瞬间应≈0）。Ctrl-C 停止。")
+    frame = 0
     try:
         while True:
             t0 = time.perf_counter()
-            human = teleop.read_action()
-            safe, triggered = safety.filter_human_action(human, last_action, FLAG_BOTH)
+            leader_delta = float(np.abs(
+                teleop.read_action()[_ARM_JOINT_IDX]
+                - teleop._leader_origin[_ARM_JOINT_IDX]).max())
+            target = teleop.mapped_action()   # 增量映射后的从手目标
+            prev = last_action.copy()
+            safe, triggered = safety.filter_human_action(target, last_action, FLAG_BOTH)
             if triggered:
-                print("[selftest-3][WARN] 动作被安全过滤拦截，保持当前位姿（放慢主手）")
+                print(f"[selftest-3][WARN] frame={frame} 安全过滤拦截，保持位姿（放慢主手）")
                 env.step(last_action, FLAG_BOTH)
             else:
                 env.step(safe, FLAG_BOTH)
                 last_action = safe
+            # 本帧从手位移（相邻帧差）；以及从手累计位移（相对 follower_origin）
+            step_move = float(np.abs(last_action[_ARM_JOINT_IDX] - prev[_ARM_JOINT_IDX]).max())
+            follower_cum = float(np.abs(
+                last_action[_ARM_JOINT_IDX] - follower_now[_ARM_JOINT_IDX]).max())
+            # 关键验证：主手累计增量 ≈ 从手累计位移（应 1:1 跟随）
+            if frame < 10 or frame % 10 == 0:
+                print(f"[selftest-3] frame={frame:4d} 主手累计增量={leader_delta:.4f} "
+                      f"从手累计位移={follower_cum:.4f} 本帧步长={step_move:.4f}")
+            frame += 1
             rest = dt - (time.perf_counter() - t0)
             if rest > 0:
                 time.sleep(rest)
     except KeyboardInterrupt:
-        teleop.lock()
-        print("\n[selftest-3] 跟随结束，已锁主手")
+        teleop.clear_anchor()
+        print("\n[selftest-3] 跟随结束")
 
 
 def run_button_test(teleop: TeleopAdapter):
@@ -184,8 +213,8 @@ def main(args: Args):
         return
 
     print("[selftest] 连接 leader arm...")
-    # 黄按钮测试需要监听线程；其余档位保持原行为（不自动切扭矩）
-    teleop = TeleopAdapter(enable_button_monitor=args.button_test)
+    # 黄按钮测试和档位3跟随都需要监听线程；其余档位保持原行为（不自动切扭矩）
+    teleop = TeleopAdapter(enable_button_monitor=(args.button_test or args.drive))
     print("[selftest] leader arm 连接成功")
 
     if args.button_test:

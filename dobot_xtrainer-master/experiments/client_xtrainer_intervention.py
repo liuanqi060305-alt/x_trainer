@@ -80,7 +80,10 @@ class Args:
 
     # ---- 人工接管（本脚本恒启用）----
     enable_human_intervention: bool = True
-    align_threshold_rad: float = 0.1     # HUMAN_ALIGN 对齐门限：主从最大关节差
+    # HUMAN_ALIGN 对齐门限：主从最大单关节差。真机实测徒手对齐到 0.1rad(5.7°)不现实
+    # (顾此失彼，0.33 反而调到 0.43)，放宽到 0.45rad(~26°)。防猛跳的真正兜底是进入
+    # 跟随后 servo_action_check 的 0.9rad 单步限幅，门限只做粗筛。
+    align_threshold_rad: float = 0.45
     handoff_settle_ms: float = 400.0     # 交还时保持当前位姿的 settle 时长（速度不可信，用固定保持）
     key_debounce_ms: float = 50.0
 
@@ -169,14 +172,19 @@ class InterventionRuntime:
         print(f"[ALIGN] 主从最大关节差 {delta:.3f} rad (门限 {self.args.align_threshold_rad}) {flag}")
 
     def _step_human(self) -> None:
-        """HUMAN_CONTROL 一步：读主手 → 过滤 → 下发。executed == human。"""
+        """HUMAN_CONTROL 一步：增量映射读主手目标 → 过滤 → 下发。executed == human。
+
+        用增量映射（teleop.mapped_action）：从手目标 = 从手起点 + 主手相对起点的变化。
+        进入瞬间零跳变，从手只跟随主手的相对运动，主从对齐残留偏差被起点差吸收。
+        起点在 ALIGN->HUMAN 转换时由 teleop.anchor 锚定（见 _handle_state_command）。
+        """
         try:
-            human = self.teleop.read_action()
+            target = self.teleop.mapped_action()
         except Exception as e:  # 遥操作失联：保持位姿，不重复最后指令（方案 §8）
             print(f"[HUMAN][WARN] 读主手失败，保持当前位姿: {e!r}")
             self._hold()
             return
-        safe, triggered = self.safety.filter_human_action(human, self.last_action, FLAG_BOTH)
+        safe, triggered = self.safety.filter_human_action(target, self.last_action, FLAG_BOTH)
         if triggered:
             # 单步过大或限位：保持位姿并提示，不贸然下发；操作员可放慢或按 g 交还
             print("[HUMAN][WARN] 人工动作被安全过滤拦截，保持当前位姿")
@@ -213,6 +221,7 @@ class InterventionRuntime:
         print(f"[HANDOFF] 基于最新状态重新推理，新 chunk {self.vla.queue_len()} 帧")
 
         # 7) 交还完成
+        self.teleop.clear_anchor()   # 清除增量映射起点
         self.mgr.end_intervention()
         self.sm.transition_to(ControlMode.VLA_CONTROL)
         print("[HANDOFF] 交还完成 -> VLA_CONTROL")
@@ -255,10 +264,13 @@ class InterventionRuntime:
             follower = np.asarray(self.obs["joint_positions"], dtype=np.float32)
             delta = self.teleop.pose_delta_to(follower)
             if delta < self.args.align_threshold_rad:
-                # 对齐达标：以从手当前姿态作为 human 跟随的 last_action 基准
+                # 对齐达标：锚定增量映射起点（主手当前=leader_origin, 从手当前=follower_origin）。
+                # 此后 _step_human 用 mapped_action 只跟随主手相对运动，进入零跳变。
+                self.teleop.anchor(follower)
                 self.last_action = follower.copy()
                 self.sm.transition_to(ControlMode.HUMAN_CONTROL)
-                print(f"[ALIGN->HUMAN] 对齐达标 {delta:.3f} rad，进入人工控制")
+                print(f"[ALIGN->HUMAN] 对齐达标 {delta:.3f} rad，已锚定起点，进入人工控制（增量映射）")
+                print("[ALIGN->HUMAN] 请短按黄按钮解锁主手，握着遥操作；完成后按 g 交还")
             else:
                 print(f"[ALIGN] 未达标 {delta:.3f} rad >= {self.args.align_threshold_rad}，继续对齐")
         elif cmd == im.CMD_GIVE_BACK:
