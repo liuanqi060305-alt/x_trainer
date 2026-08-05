@@ -1,0 +1,354 @@
+"""XTrainer VLA 推理 + 人工接管 + 安全交还 客户端（独立脚本）。
+
+与 client_xtrainer_dual.py 并列，不改动后者。本脚本在 VLA 推理链路外增加一套
+控制权切换状态机（见 /home/iml/.claude/plans/cuddly-munching-eagle.md）：
+
+    VLA_CONTROL --(i)--> HUMAN_ALIGN --(对齐达标 + c)--> HUMAN_CONTROL
+    HUMAN_CONTROL --(g)--> HANDOFF_BACK --(清旧动作/等稳定/重新推理)--> VLA_CONTROL
+    任意态 --(e / 限位 / 通信异常)--> EMERGENCY_STOP
+
+接管设备：Dynamixel leader arm（主手）。触发：键盘（输字母+回车）。
+接管期间暂停 VLA 推理。接管进入要求人先手动对齐（避免主从姿态差大时从手猛跳）。
+
+【阶段2 范围】三态切换 VLA↔ALIGN↔HUMAN + 最小可用 HANDOFF_BACK。
+    完整安全交还（阶段4）、干预日志（阶段6）、异常兜底（阶段7）后续增强。
+
+【真机低速】务必先在 launch_nodes 侧把 SpeedFactor 调低，并用 --control_hz 降频。
+所有动作下发集中在 _send() 单一出口，VLA 与人工动作共用同一 SafetyFilter。
+
+运行前提：
+    1) 另一终端启动从手服务端：python experiments/launch_nodes.py
+    2) 启动 openpi 策略服务端（websocket）
+    3) leader arm（主手）上电、串口就绪（dobot_settings.ini 配好）
+"""
+import os
+import sys
+from dataclasses import dataclass
+from typing import Any, Dict, Literal, Optional
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.append(BASE_DIR)
+sys.path.append(os.path.join(BASE_DIR, "third_party"))
+
+import time
+
+import numpy as np
+import tyro
+
+from dobot_control.env import RobotEnv
+from dobot_control.robots.robot_node import ZMQClientRobot
+
+# 复用纯 VLA 脚本的 I/O 与安全实现，不重写
+from experiments.client_xtrainer_dual import (
+    start_cameras, build_observation, reset_to_start, to_ws, fresh_obs,
+    LEFT_GRIPPER_IDX, RIGHT_GRIPPER_IDX, STATE_DIM,
+)
+
+from experiments.intervention.control_state_machine import (
+    ControlStateMachine, ControlMode)
+from experiments.intervention import intervention_manager as im
+from experiments.intervention.intervention_manager import InterventionManager
+from experiments.intervention.safety_filter import SafetyFilter
+from experiments.intervention.teleop_adapter import TeleopAdapter
+from experiments.intervention.vla_adapter import VLAAdapter
+
+# 双臂都参与下发
+FLAG_BOTH = np.array([1, 1])
+
+
+@dataclass
+class Args:
+    # ---- 策略服务端（openpi websocket）----
+    host: str = "https://member.aicloud.szu.edu.cn:11443/inf-app/a20575769530593280343986/"
+    port: int | None = None
+    api_key: str | None = None
+    prompt: str = "Mating assembly of yellow male pin and blue female sleeve."
+
+    # ---- 从手机械臂服务端（本项目 ZMQ）----
+    robot_port: int = 6001
+    hostname: str = "127.0.0.1"
+
+    state_mode: Literal["joint", "eef"] = "joint"
+    image_height: int = 224
+    image_width: int = 224
+
+    # ---- 动作块执行 ----
+    exe_chunk: int = 25
+    # 低速默认：真机接管首测建议 8~12Hz，配合 launch_nodes 侧低 SpeedFactor
+    control_hz: float = 10.0
+    num_steps: int = 9000
+
+    # ---- 人工接管（本脚本恒启用）----
+    enable_human_intervention: bool = True
+    align_threshold_rad: float = 0.1     # HUMAN_ALIGN 对齐门限：主从最大关节差
+    handoff_settle_ms: float = 400.0     # 交还时保持当前位姿的 settle 时长（速度不可信，用固定保持）
+    key_debounce_ms: float = 50.0
+
+    # 工作空间 Z 下限（mm），沿用纯 VLA 脚本
+    left_z_min: float = 30.0
+    right_z_min: float = 30.0
+
+    # no-op 占位：本项目 VLA 无状态，交还不需要真正 reset history（见 vla_adapter）
+    reset_vla_history_after_intervention: bool = True
+
+
+class InterventionRuntime:
+    """组装状态机 + 三个适配器 + 安全过滤，驱动接管版主循环。
+
+    单一下发出口 _send()：任何 env.step 都经此，保证「任意时刻只有一个动作来源
+    写机器人」，且 VLA 与人工动作共用同一 SafetyFilter。
+    """
+
+    def __init__(self, args: Args, env: RobotEnv, vla: VLAAdapter,
+                 teleop: TeleopAdapter, safety: SafetyFilter, mgr: InterventionManager):
+        self.args = args
+        self.env = env
+        self.vla = vla
+        self.teleop = teleop
+        self.safety = safety
+        self.mgr = mgr
+        self.sm = ControlStateMachine()
+
+        self.last_action: Optional[np.ndarray] = None  # 上一帧实际下发值
+        self.obs: Dict[str, Any] = {}
+        self.dt = 1.0 / args.control_hz
+
+    # ---------- 单一下发出口 ----------
+    def _send(self, action: np.ndarray) -> None:
+        """唯一 env.step 出口。调用方必须已过 SafetyFilter。"""
+        self.obs = self.env.step(action, FLAG_BOTH)
+        # 读回夹爪恒为 1.0，用下发值覆写（与采集/纯VLA一致）
+        self.obs["joint_positions"][LEFT_GRIPPER_IDX] = action[LEFT_GRIPPER_IDX]
+        self.obs["joint_positions"][RIGHT_GRIPPER_IDX] = action[RIGHT_GRIPPER_IDX]
+        self.last_action = np.asarray(action, dtype=np.float32).copy()
+
+    def _hold(self) -> None:
+        """保持当前位姿：重复下发 last_action（本项目无原生 hold_position）。"""
+        if self.last_action is not None:
+            self._send(self.last_action)
+
+    def _emergency(self, why: str) -> None:
+        print(f"[intervention][EMERGENCY] {why}")
+        self.sm.transition_to(ControlMode.EMERGENCY_STOP)
+        self.safety.emergency_stop()
+
+    def _sleep_rest(self, t0: float) -> None:
+        rest = self.dt - (time.perf_counter() - t0)
+        if rest > 0:
+            time.sleep(rest)
+
+    # ---------- 各状态一步 ----------
+    def _step_vla(self) -> None:
+        """VLA_CONTROL 一步：队列空则推理补队，取一帧过滤下发。允许中途接管。"""
+        # 接管请求优先于本步动作：确保 chunk 执行中途可立即停 VLA（验收测试2）
+        if self._maybe_enter_intervention():
+            return
+
+        if not self.vla.has_actions():
+            observation = build_observation(self.env, self.args, self.last_action)
+            chunk = self.vla.predict(observation)
+            self.vla.fill_queue(chunk, self.args.exe_chunk)
+            print(f"[VLA] 新 chunk 入队 {self.vla.queue_len()} 帧")
+
+        action = self.vla.pop_action()
+        if action is None:
+            return
+        safe, triggered = self.safety.filter_vla_action(action)
+        if triggered:
+            self._emergency("VLA 动作触发限位")
+            return
+        self._send(safe)
+
+    def _step_align(self) -> None:
+        """HUMAN_ALIGN 一步：从手保持不动，打印主从差值，等操作员对齐后按 c。"""
+        self._hold()  # 从手保持在接管瞬间的姿态，不响应主手
+        follower = np.asarray(self.obs["joint_positions"], dtype=np.float32)
+        delta = self.teleop.pose_delta_to(follower)
+        aligned = delta < self.args.align_threshold_rad
+        flag = "✓达标" if aligned else "…继续摆主手"
+        print(f"[ALIGN] 主从最大关节差 {delta:.3f} rad (门限 {self.args.align_threshold_rad}) {flag}")
+
+    def _step_human(self) -> None:
+        """HUMAN_CONTROL 一步：读主手 → 过滤 → 下发。executed == human。"""
+        try:
+            human = self.teleop.read_action()
+        except Exception as e:  # 遥操作失联：保持位姿，不重复最后指令（方案 §8）
+            print(f"[HUMAN][WARN] 读主手失败，保持当前位姿: {e!r}")
+            self._hold()
+            return
+        safe, triggered = self.safety.filter_human_action(human, self.last_action, FLAG_BOTH)
+        if triggered:
+            # 单步过大或限位：保持位姿并提示，不贸然下发；操作员可放慢或按 g 交还
+            print("[HUMAN][WARN] 人工动作被安全过滤拦截，保持当前位姿")
+            self._hold()
+            return
+        self._send(safe)
+
+    def _step_handoff(self) -> None:
+        """HANDOFF_BACK：锁主手 → 清队列 → settle 保持 → 读新 obs → 重新推理 → 回 VLA。
+
+        阶段2 的最小可用版本；完整 7 步交还在阶段4 细化。
+        """
+        print("[HANDOFF] 开始安全交还")
+        self.teleop.lock()                    # 1) 锁主手扭矩，防止交还后主手被碰
+        dropped = self.vla.clear_action_queue()  # 2) 清空接管前的旧动作
+        self.vla.invalidate_pending()         # 过期结果失效（本项目 no-op）
+        if self.args.reset_vla_history_after_intervention:
+            self.vla.reset_history_if_supported()  # 3) 本项目 no-op
+        print(f"[HANDOFF] 清空旧动作 {dropped} 帧")
+
+        # 4) 等稳定：关节速度是假数据，改用固定 settle 保持当前位姿（方案 load-bearing 事实1）
+        settle_end = time.perf_counter() + self.args.handoff_settle_ms / 1000.0
+        while time.perf_counter() < settle_end:
+            self._hold()
+            time.sleep(self.dt)
+
+        # 5) 读全新观测（禁止复用接管前 obs）
+        self.obs = fresh_obs(self.env, self.last_action)
+        # 6) 用新 obs 重新推理，新 chunk 入已清空队列
+        observation = build_observation(self.env, self.args, self.last_action)
+        chunk = self.vla.predict(observation)
+        self.vla.fill_queue(chunk, self.args.exe_chunk)
+        print(f"[HANDOFF] 基于最新状态重新推理，新 chunk {self.vla.queue_len()} 帧")
+
+        # 7) 交还完成
+        self.mgr.end_intervention()
+        self.sm.transition_to(ControlMode.VLA_CONTROL)
+        print("[HANDOFF] 交还完成 -> VLA_CONTROL")
+
+    # ---------- 接管请求处理 ----------
+    def _maybe_enter_intervention(self) -> bool:
+        """VLA_CONTROL 下检测到 i：清队列、松主手、进 HUMAN_ALIGN。返回是否已切换。"""
+        if self.mgr.peek() != im.CMD_INTERVENE:
+            return False
+        self.mgr.take()
+        iid = self.mgr.begin_intervention()
+        dropped = self.vla.clear_action_queue()   # 立即停 VLA：清掉剩余 chunk
+        self.teleop.unlock()                       # 松主手，让操作员徒手摆到对齐
+        self.sm.transition_to(ControlMode.HUMAN_ALIGN)
+        print(f"[VLA->ALIGN] 接管请求 id={iid}，丢弃剩余 VLA 动作 {dropped} 帧，请摆主手对齐后按 c")
+        return True
+
+    def _handle_global_command(self, cmd: str) -> bool:
+        """处理与当前状态无关的全局命令(e/q/s)。返回 False 表示应退出主循环。"""
+        if cmd == im.CMD_EMERGENCY:
+            self._emergency("操作员急停")
+            return False
+        if cmd == im.CMD_QUIT:
+            print("[intervention] 操作员退出")
+            return False
+        if cmd == im.CMD_SUCCESS and self.sm.mode == ControlMode.VLA_CONTROL:
+            self.sm.transition_to(ControlMode.SUCCESS)
+            print("[intervention] 任务标记成功 -> SUCCESS")
+            return False
+        return True
+
+    def _handle_state_command(self, cmd: str) -> None:
+        """处理与状态相关的命令：c(确认对齐)、g(交还/放弃)。"""
+        mode = self.sm.mode
+        if cmd == im.CMD_CONFIRM_ALIGN and mode == ControlMode.HUMAN_ALIGN:
+            follower = np.asarray(self.obs["joint_positions"], dtype=np.float32)
+            delta = self.teleop.pose_delta_to(follower)
+            if delta < self.args.align_threshold_rad:
+                # 对齐达标：以从手当前姿态作为 human 跟随的 last_action 基准
+                self.last_action = follower.copy()
+                self.sm.transition_to(ControlMode.HUMAN_CONTROL)
+                print(f"[ALIGN->HUMAN] 对齐达标 {delta:.3f} rad，进入人工控制")
+            else:
+                print(f"[ALIGN] 未达标 {delta:.3f} rad >= {self.args.align_threshold_rad}，继续对齐")
+        elif cmd == im.CMD_GIVE_BACK:
+            if mode == ControlMode.HUMAN_CONTROL:
+                self.sm.transition_to(ControlMode.HANDOFF_BACK)
+            elif mode == ControlMode.HUMAN_ALIGN:
+                # 对齐中放弃接管：锁主手，回 VLA
+                self.teleop.lock()
+                self.mgr.end_intervention()
+                self.sm.transition_to(ControlMode.VLA_CONTROL)
+                print("[ALIGN->VLA] 放弃接管")
+
+    # ---------- 主循环 ----------
+    def run(self) -> None:
+        print(im.HELP_TEXT)
+        print(f"[intervention] 初始状态 {self.sm.mode.name}，control_hz={self.args.control_hz}")
+        self.teleop.lock()  # 起始 VLA 控制，主手锁死
+
+        t = 0
+        while t < self.args.num_steps and not self.sm.is_terminal():
+            t0 = time.perf_counter()
+
+            cmd = self.mgr.take()
+            if cmd is not None:
+                if not self._handle_global_command(cmd):
+                    break
+                self._handle_state_command(cmd)
+
+            if self.mgr.eof:
+                print("[intervention] stdin 关闭，退出")
+                break
+
+            mode = self.sm.mode
+            if mode == ControlMode.VLA_CONTROL:
+                self._step_vla()
+            elif mode == ControlMode.HUMAN_ALIGN:
+                self._step_align()
+            elif mode == ControlMode.HUMAN_CONTROL:
+                self._step_human()
+            elif mode == ControlMode.HANDOFF_BACK:
+                self._step_handoff()
+
+            self._sleep_rest(t0)
+            t += 1
+
+        print(f"[intervention] 主循环结束，末态 {self.sm.mode.name}")
+
+
+def main(args: Args):
+    start_cameras()
+
+    robot_client = ZMQClientRobot(port=args.robot_port, host=args.hostname)
+    env = RobotEnv(robot_client)
+    env.set_do_status([1, 0])
+    env.set_do_status([2, 0])
+    env.set_do_status([3, 0])
+    print("robot init success...")
+
+    reset_to_start(env)
+    print("reset to start pose done.")
+
+    uri = to_ws(args.host)
+    print(f"Connecting to policy server {uri}"
+          + (f":{args.port}" if args.port is not None else "") + " ...")
+    vla = VLAAdapter(uri=uri, port=args.port, api_key=args.api_key)
+    print("policy server connected.")
+
+    teleop = TeleopAdapter()
+    print("leader arm (teleop) connected.")
+
+    safety = SafetyFilter(env, args)
+    mgr = InterventionManager(debounce_ms=args.key_debounce_ms)
+    mgr.start()
+
+    runtime = InterventionRuntime(args, env, vla, teleop, safety, mgr)
+
+    # 初始 last_action：拍照位关节 + 夹爪张开
+    obs0 = env.get_obs()
+    last_action = np.asarray(obs0["joint_positions"], dtype=np.float32)
+    last_action[LEFT_GRIPPER_IDX] = 1.0
+    last_action[RIGHT_GRIPPER_IDX] = 1.0
+    runtime.last_action = last_action
+    runtime.obs = fresh_obs(env, last_action)
+
+    try:
+        runtime.run()
+    finally:
+        # 退出兜底：锁主手、停机保持，关闭连接
+        try:
+            teleop.lock()
+        except Exception as e:
+            print(f"[intervention] 退出时锁主手失败: {e!r}")
+        robot_client.close()
+        print("Task finished / interfaces closed.")
+
+
+if __name__ == "__main__":
+    main(tyro.cli(Args))
