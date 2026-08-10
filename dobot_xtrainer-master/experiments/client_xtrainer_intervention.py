@@ -3,12 +3,17 @@
 与 client_xtrainer_dual.py 并列，不改动后者。本脚本在 VLA 推理链路外增加一套
 控制权切换状态机（见 /home/iml/.claude/plans/cuddly-munching-eagle.md）：
 
+    IDLE --(r 复位并开始)--> VLA_CONTROL
     VLA_CONTROL --(i)--> HUMAN_ALIGN --(对齐达标 + c)--> HUMAN_CONTROL
     HUMAN_CONTROL --(g)--> HANDOFF_BACK --(清旧动作/等稳定/重新推理)--> VLA_CONTROL
-    任意态 --(e / 限位 / 通信异常)--> EMERGENCY_STOP
+    任意控制态 --(s 存本条 / q 丢本条)--> IDLE   （连续录制，不退出）
+    任意态 --(e / 限位 / 通信异常)--> EMERGENCY_STOP（终止）；x = 收工优雅退出
 
 接管设备：Dynamixel leader arm（主手）。触发：键盘（输字母+回车）。
 接管期间暂停 VLA 推理。接管进入要求人先手动对齐（避免主从姿态差大时从手猛跳）。
+
+【连续录制】一进程录多条 episode，只有按 s 的成功条落盘；q/e/x/Ctrl-C 一律丢弃。
+    每条开始（r）先 reset_to_start 复位。IDLE 是 episode 之间的暂停枢纽。
 
 【实施进度】阶段1-5 完成：状态机（阶段1）、三态切换+增量映射（阶段2）、接管开始
     清空队列+钉住位置（阶段3）、完整安全交还7+1步+首帧大增量保护（阶段4）、
@@ -468,8 +473,14 @@ class InterventionRuntime:
         self.vla.invalidate_pending()
         # 3) 立即钉住当前实际位置：读真实关节，用它覆盖 last_action 后 hold，
         #    避免用"接管前最后一帧 VLA 目标"钉住（那可能还没走到、或正是插歪的位置）。
+        #    ⚠️ 夹爪例外：机器人读回的夹爪恒为 1.0（dobot.py 硬编码假数据，见记忆），
+        #    若直接用 get_obs 的夹爪钉住，会在按 i 的瞬间把夹爪强制张开、松掉夹持物。
+        #    故夹爪维（6/13）保留上一帧实际下发值（真实夹持意图），只有关节用真实读回。
         try:
             cur = np.asarray(self.env.get_obs()["joint_positions"], dtype=np.float32)
+            if self.last_action is not None:
+                cur[LEFT_GRIPPER_IDX] = self.last_action[LEFT_GRIPPER_IDX]
+                cur[RIGHT_GRIPPER_IDX] = self.last_action[RIGHT_GRIPPER_IDX]
             self.last_action = cur.copy()
             self._hold()
         except Exception as e:
@@ -481,18 +492,117 @@ class InterventionRuntime:
         return True
 
     def _handle_global_command(self, cmd: str) -> bool:
-        """处理与当前状态无关的全局命令(e/q/s)。返回 False 表示应退出主循环。"""
+        """处理全局命令(e/x/s/q/r)。返回 False 表示应退出主循环(e/x)。
+
+        连续录制语义：
+          s = 本条成功 -> 存盘 -> 回 IDLE 暂停（不退出）
+          q = 本条放弃 -> 丢弃不存 -> 回 IDLE 暂停（不退出）
+          r = IDLE 下复位并开始下一条
+          e = 急停停机 -> 终止程序
+          x = 收工优雅退出（当前条丢弃不存）
+        """
         if cmd == im.CMD_EMERGENCY:
+            self._end_or_discard_episode(success=False, reason="emergency", discard=True)
             self._emergency("操作员急停")
             return False
+        if cmd == im.CMD_EXIT:
+            print("[intervention] 操作员收工退出（当前条不保存）")
+            self._end_or_discard_episode(success=False, reason="operator_exit", discard=True)
+            return False
+        if cmd == im.CMD_SUCCESS:
+            if self.sm.mode == ControlMode.IDLE:
+                print("[intervention] 暂停态下 s 无效（无进行中的 episode）；摆好工件按 r 开始")
+            else:
+                # 本条成功：存盘 -> 回 IDLE。先清接管态（若在接管中按的 s）。
+                self._cleanup_intervention_if_active(end_mode="SUCCESS")
+                self._end_or_discard_episode(success=True, reason="operator_success", discard=False)
+                self._enter_idle()
+            return True
         if cmd == im.CMD_QUIT:
-            print("[intervention] 操作员退出")
-            return False
-        if cmd == im.CMD_SUCCESS and self.sm.mode == ControlMode.VLA_CONTROL:
-            self.sm.transition_to(ControlMode.SUCCESS)
-            print("[intervention] 任务标记成功 -> SUCCESS")
-            return False
+            if self.sm.mode == ControlMode.IDLE:
+                print("[intervention] 暂停态下 q 无效；收工请按 x")
+            else:
+                # 本条放弃：丢弃不存 -> 回 IDLE。
+                self._cleanup_intervention_if_active(end_mode="ABORTED")
+                self._end_or_discard_episode(success=False, reason="operator_quit", discard=True)
+                self._enter_idle()
+            return True
+        if cmd == im.CMD_START:
+            if self.sm.mode == ControlMode.IDLE:
+                self._start_new_episode()
+            else:
+                print(f"[intervention] {self.sm.mode.name} 态下 r 无效（已在录制中）")
+            return True
         return True
+
+    # ---------- episode 生命周期（连续录制）----------
+    def _cleanup_intervention_if_active(self, end_mode: str) -> None:
+        """按 s/q 时若正处于接管中（对齐/遥操/交还），补记接管结束事件并清理接管态。
+
+        锁主手兜底：s/q 可能在遥操作中按下（主手已解锁），先锁一下防它松手垮下。
+        """
+        if self.sm.mode in (ControlMode.HUMAN_ALIGN, ControlMode.HUMAN_CONTROL,
+                            ControlMode.HANDOFF_BACK):
+            if self._current_intervention_start_step is not None:
+                self.intervention_events.append({
+                    "intervention_id": self.mgr.intervention_id,
+                    "start_step": self._current_intervention_start_step,
+                    "end_step": self.step_count,
+                    "start_mode": "VLA_CONTROL",
+                    "end_mode": end_mode,
+                    "aborted": (end_mode != "SUCCESS"),
+                })
+                self._current_intervention_start_step = None
+            self.mgr.end_intervention()
+            self.teleop.clear_anchor()
+            try:
+                self.teleop.lock()   # 防遥操中按 s/q 后主手松手垮下
+            except Exception as e:  # noqa: BLE001
+                print(f"[intervention][WARN] 结束本条时锁主手失败: {e!r}")
+
+    def _end_or_discard_episode(self, success: bool, reason: str, discard: bool) -> None:
+        """收尾当前 episode：discard=True 丢弃删目录不存；否则 end_episode 落盘。"""
+        if self.recorder is None or not self.recorder.recording:
+            return
+        if discard:
+            self.recorder.discard_episode(reason=reason)
+        else:
+            extra = {
+                "final_state": self.sm.mode.name,
+                "total_steps": self.step_count,
+                "intervention_events": list(self.intervention_events),
+            }
+            self.recorder.end_episode(success=success, reason=reason, extra_meta=extra)
+            print(f"[recorder] 已保存本条，共 {self.step_count} 步，"
+                  f"{len(self.intervention_events)} 次接管")
+
+    def _enter_idle(self) -> None:
+        """回暂停态：清本条计数/事件，等操作员摆好工件按 r 开始下一条。"""
+        self.sm.transition_to(ControlMode.IDLE)
+        self.intervention_events = []
+        self._current_intervention_start_step = None
+        self.step_count = 0
+        print("[intervention] -> IDLE 暂停态。摆好工件后按 r 复位并开始下一条；收工按 x")
+
+    def _start_new_episode(self) -> None:
+        """IDLE 下按 r：锁主手 -> 复位 -> 读初始 obs -> start_episode -> 进 VLA_CONTROL。"""
+        print("[intervention] 复位中…（请勿触碰机械臂）")
+        try:
+            self.teleop.lock()   # 复位期间锁主手，防其乱动
+        except Exception as e:  # noqa: BLE001
+            print(f"[intervention][WARN] 复位前锁主手失败: {e!r}")
+        reset_to_start(self.env)
+        # 初始 last_action：拍照位关节 + 夹爪张开（与首条一致）
+        obs0 = self.env.get_obs()
+        la = np.asarray(obs0["joint_positions"], dtype=np.float32)
+        la[LEFT_GRIPPER_IDX] = 1.0
+        la[RIGHT_GRIPPER_IDX] = 1.0
+        self.last_action = la
+        self.obs = fresh_obs(self.env, la)
+        if self.recorder is not None:
+            self.recorder.start_episode()
+        self.sm.transition_to(ControlMode.VLA_CONTROL)
+        print("[intervention] 复位完成，开始录制 -> VLA_CONTROL")
 
     def _handle_state_command(self, cmd: str) -> None:
         """处理与状态相关的命令：c(确认对齐)、g(交还/放弃)。"""
@@ -539,21 +649,48 @@ class InterventionRuntime:
         print(im.HELP_TEXT)
         print(f"[intervention] 初始状态 {self.sm.mode.name}，control_hz={self.args.control_hz}")
         print("[intervention] 主手扭矩由黄按钮控制（短按解锁/再短按锁定）。")
-        print("[intervention] 开始前请确认主手处于【锁定】状态（VLA 控制期主手不应被碰动）。")
+        print("[intervention] 连续录制：一进程录多条，只有按 s 的成功条会存盘。")
+        print("[intervention] >>> 现在处于暂停态，摆好工件后按 r 复位并开始第一条 <<<")
 
+        # num_steps 是「单条 episode」的控制步上限；IDLE 空转不占额度，每条从 0 计。
         t = 0
-        while t < self.args.num_steps and not self.sm.is_terminal():
+        while not self.sm.is_terminal():
             t0 = time.perf_counter()
 
-            cmd = self.mgr.take()
-            if cmd is not None:
-                if not self._handle_global_command(cmd):
-                    break
-                self._handle_state_command(cmd)
+            # 单条超时保护：一条 episode 跑太久，强制丢弃回 IDLE（防失控长跑）
+            if self.sm.mode != ControlMode.IDLE and t >= self.args.num_steps:
+                print(f"[intervention] 本条已达 num_steps={self.args.num_steps} 上限，丢弃回 IDLE")
+                self._cleanup_intervention_if_active(end_mode="TIMEOUT")
+                self._end_or_discard_episode(success=False, reason="num_steps", discard=True)
+                self._enter_idle()
+                t = 0
+                continue
+
+            # 命令分发。i(请求接管) 的处理内聚在 _step_vla -> _maybe_enter_intervention
+            # 里（靠 peek），主循环在 VLA_CONTROL 态不能把 i take 走，否则 _step_vla
+            # peek 不到、命令被静默丢弃（按 i 无反应的根因）。故 VLA_CONTROL 下 peek 到 i
+            # 时跳过取用，留给 _step_vla；其他态的 i 无意义，正常取走并提示忽略。
+            leave_i_for_step_vla = (self.mgr.peek() == im.CMD_INTERVENE
+                                    and self.sm.mode == ControlMode.VLA_CONTROL)
+            if not leave_i_for_step_vla:
+                cmd = self.mgr.take()
+                if cmd is not None:
+                    if cmd == im.CMD_INTERVENE:
+                        # 非 VLA_CONTROL 态按 i：忽略并提示（避免卡在 pending 无反馈）
+                        print(f"[intervention] 当前 {self.sm.mode.name} 态忽略 i（仅 VLA_CONTROL 可请求接管）")
+                    elif not self._handle_global_command(cmd):
+                        break
+                    else:
+                        self._handle_state_command(cmd)
 
             if self.mgr.eof:
                 print("[intervention] stdin 关闭，退出")
                 break
+
+            # IDLE 暂停态：不跑控制步、不查写盘，只慢速空转等命令(r/x)。t 不累加。
+            if self.sm.mode == ControlMode.IDLE:
+                time.sleep(0.05)
+                continue
 
             # 录制写盘故障：writer 线程死掉/磁盘满时置位，立即急停（对齐纯 VLA 脚本行为）
             if self.recorder is not None and self.recorder.writer_failed:
@@ -582,7 +719,8 @@ class InterventionRuntime:
                 break
 
             self._sleep_rest(t0)
-            t += 1
+            # s/q 把状态切回了 IDLE：本条已结束，控制步计数归零，下一条重新计
+            t = 0 if self.sm.mode == ControlMode.IDLE else t + 1
 
         print(f"[intervention] 主循环结束，末态 {self.sm.mode.name}")
 
@@ -597,9 +735,7 @@ def main(args: Args):
     env.set_do_status([3, 0])
     print("robot init success...")
 
-    reset_to_start(env)
-    print("reset to start pose done.")
-
+    # 不在此复位：复位由 IDLE 态按 r 时的 _start_new_episode 统一做（每条开始都复位）。
     uri = to_ws(args.host)
     print(f"Connecting to policy server {uri}"
           + (f":{args.port}" if args.port is not None else "") + " ...")
@@ -613,20 +749,18 @@ def main(args: Args):
     mgr = InterventionManager(debounce_ms=args.key_debounce_ms)
     mgr.start()
 
-    # 录制器初始化（如果启用）
+    # 录制器初始化（如果启用）。RolloutRecorder 只收 save_dir，故拼成
+    # <save_data_path>/<project_name>/collect_data（与纯 VLA 脚本一致）。
     recorder = None
     if args.record:
-        recorder = RolloutRecorder(
-            save_data_path=args.save_data_path,
-            project_name=args.project_name,
-            queue_size=args.record_queue_size,
-            writer_threads=args.writer_threads,
-        )
-        print(f"[recorder] 已启用，存储路径 {args.save_data_path}/{args.project_name}")
+        save_dir = os.path.join(args.save_data_path, args.project_name, "collect_data")
+        recorder = RolloutRecorder(save_dir, queue_size=args.record_queue_size,
+                                   writer_threads=args.writer_threads)
+        print(f"[recorder] 已启用，存储路径 {save_dir}")
 
     runtime = InterventionRuntime(args, env, vla, teleop, safety, mgr, recorder=recorder)
 
-    # 初始 last_action：拍照位关节 + 夹爪张开
+    # 初始 last_action：拍照位关节 + 夹爪张开（首条按 r 复位后 _start_new_episode 会重置）
     obs0 = env.get_obs()
     last_action = np.asarray(obs0["joint_positions"], dtype=np.float32)
     last_action[LEFT_GRIPPER_IDX] = 1.0
@@ -634,31 +768,20 @@ def main(args: Args):
     runtime.last_action = last_action
     runtime.obs = fresh_obs(env, last_action)
 
-    # 开始录制（如果启用）
-    if recorder is not None:
-        episode_meta = {
-            "task_prompt": args.prompt,
-            "control_hz": args.control_hz,
-            "exe_chunk": args.exe_chunk,
-            "enable_human_intervention": args.enable_human_intervention,
-        }
-        recorder.start_episode(episode_meta)
-        print("[recorder] episode 开始")
-
     try:
         runtime.run()
     finally:
-        # 结束录制（如果启用）
-        if recorder is not None and recorder.recording:
-            episode_meta_final = {
-                "final_state": runtime.sm.mode.name,
-                "total_steps": runtime.step_count,
-                "intervention_events": runtime.intervention_events,
-            }
-            recorder.end_episode(episode_meta_final)
-            print(f"[recorder] episode 结束，共 {runtime.step_count} 步，{len(runtime.intervention_events)} 次接管")
-
-        # 退出兜底：锁主手、停机保持，关闭连接
+        # 退出兜底。run() 内的 s/q/e/x 已收尾好当条 episode；此处只兜底极端情况
+        # （异常/Ctrl-C 中断时仍有进行中的 episode）：一律丢弃不存（只存 s 成功条）。
+        if recorder is not None:
+            if recorder.recording:
+                recorder.discard_episode(reason="process_exit")
+            recorder.close()   # 停 writer 线程
+        # 先停后台黄按钮监听线程再锁主手关串口，减少退出时 C++ 层收尾崩溃(核心已转储)
+        try:
+            teleop.stop_button_monitor()
+        except Exception as e:
+            print(f"[intervention] 停按钮监听失败: {e!r}")
         try:
             teleop.lock()
         except Exception as e:

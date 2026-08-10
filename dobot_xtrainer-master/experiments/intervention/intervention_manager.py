@@ -4,13 +4,15 @@
 行缓冲 stdin 后台线程思路（输入字母后回车），刻意不用 termios cbreak：
 cbreak 必须在 finally 里恢复终端，异常退出会把操作员 shell 留在 echo off。
 
-命令语义：
-    i  request intervention  —— VLA_CONTROL 下请求接管，进入 HUMAN_ALIGN
-    c  confirm align         —— HUMAN_ALIGN 下确认对齐达标，进入 HUMAN_CONTROL
-    g  give back             —— HUMAN_CONTROL 下交还，进入 HANDOFF_BACK
-    e  emergency stop        —— 任意态急停
-    s  success               —— 标记任务成功结束
-    q  quit                  —— 退出主循环
+命令语义（连续录制：一进程录多条，只存 s 标记成功的）：
+    r  start      —— 暂停态(IDLE)下复位并开始录下一条 episode
+    i  intervene  —— VLA_CONTROL 下请求接管，进入 HUMAN_ALIGN
+    c  confirm    —— HUMAN_ALIGN 下确认对齐达标，进入 HUMAN_CONTROL
+    g  give back  —— HUMAN_CONTROL 下交还 VLA / HUMAN_ALIGN 下放弃本次接管
+    s  success    —— 本条成功：存盘，回暂停态（不退出）
+    q  quit-ep    —— 本条放弃：丢弃不存，回暂停态（不退出）
+    e  emergency  —— 任意态急停，停机并终止程序
+    x  exit       —— 收工优雅退出程序（当前条丢弃）
 
 边沿/去抖：命令是离散事件（按一次触发一次），take() 取走即清空，天然只触发
 一次，等价于 rising edge only。去抖用时间窗：window 内的重复同一命令被丢弃，
@@ -22,23 +24,27 @@ import time
 from typing import Optional
 
 # 命令常量
+CMD_START = "r"          # 暂停态：复位并开始录下一条 episode
 CMD_INTERVENE = "i"
 CMD_CONFIRM_ALIGN = "c"
 CMD_GIVE_BACK = "g"
 CMD_EMERGENCY = "e"
-CMD_SUCCESS = "s"
-CMD_QUIT = "q"
-_VALID = (CMD_INTERVENE, CMD_CONFIRM_ALIGN, CMD_GIVE_BACK,
-          CMD_EMERGENCY, CMD_SUCCESS, CMD_QUIT)
+CMD_SUCCESS = "s"        # 本条成功：存盘 -> 回暂停态（不退出）
+CMD_QUIT = "q"           # 本条放弃：丢弃不存 -> 回暂停态（不退出）
+CMD_EXIT = "x"           # 收工：优雅退出程序
+_VALID = (CMD_START, CMD_INTERVENE, CMD_CONFIRM_ALIGN, CMD_GIVE_BACK,
+          CMD_EMERGENCY, CMD_SUCCESS, CMD_QUIT, CMD_EXIT)
 
 HELP_TEXT = (
     "\n[intervention] 操作命令（输入字母后回车）：\n"
+    "    r = 复位并开始录制下一条（暂停态时按）\n"
     "    i = 请求接管（VLA 控制中 -> 进入对齐）\n"
     "    c = 确认已对齐（对齐达标后 -> 进入人工控制）\n"
-    "    g = 交还 VLA（人工控制中 -> 安全交还并重新推理）\n"
-    "    e = 急停\n"
-    "    s = 标记任务成功并结束\n"
-    "    q = 退出\n"
+    "    g = 交还 VLA（人工控制中 -> 安全交还）/ 放弃本次接管（对齐中）\n"
+    "    s = 本条成功：存盘 -> 回暂停态（不退出，摆好工件按 r 继续）\n"
+    "    q = 本条放弃：丢弃不存 -> 回暂停态（不退出）\n"
+    "    e = 急停（停机并终止程序）\n"
+    "    x = 收工退出程序（当前条丢弃不存）\n"
 )
 
 
@@ -128,6 +134,12 @@ class InterventionManager:
             cmd = line.strip().lower()
             if not cmd:
                 continue
+            # 容错：VLA 日志一直刷屏会把正在输入的字符冲散，操作员容易在没回车时多敲，
+            # 使一行变成 "ii" / "iii" 这类同一命令的重复。整行若是单个有效命令的重复，
+            # 收敛成该命令（去掉内部空白后判断），避免误报"未知命令"。急停 e 尤其不能漏。
+            collapsed = "".join(cmd.split())
+            if len(set(collapsed)) == 1 and collapsed[0] in _VALID:
+                cmd = collapsed[0]
             if cmd not in _VALID:
                 print(f"[intervention] 未知命令 {cmd!r}；有效: {' '.join(_VALID)}")
                 continue

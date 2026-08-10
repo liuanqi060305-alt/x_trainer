@@ -174,9 +174,12 @@ class RolloutRecorder:
         self._queue_high_water = max(self._queue_high_water, self._q.qsize())
         self._frame_wall_times.append(obs_snap["timestamp"])
 
-    def end_episode(self, success: bool, reason: str = "") -> Optional[str]:
+    def end_episode(self, success: bool, reason: str = "",
+                    extra_meta: Optional[Dict[str, Any]] = None) -> Optional[str]:
         """收尾当前 episode：排空队列 → 截断残帧 → 原子写 meta.json。
 
+        extra_meta：可选,合并进 meta.json 的额外字段(如接管场景的 intervention_events /
+        total_steps / final_state)。固定字段优先,extra_meta 不覆盖它们。
         返回 episode 目录路径；没有进行中的 episode 时返回 None。
         """
         if self._ep_dir is None:
@@ -201,6 +204,10 @@ class RolloutRecorder:
             "queue_drained": drained,
             "writer_failed": self._writer_failed.is_set(),
         }
+        if extra_meta:
+            # 额外字段合并,但固定字段(上面那些)不被覆盖,保证下游解析口径稳定
+            for k, v in extra_meta.items():
+                meta.setdefault(k, v)
         self._write_meta_atomic(ep_dir, meta)   # 4) 原子写，存在即代表完整且已标注
         self._append_index_csv(meta)
 
@@ -210,6 +217,27 @@ class RolloutRecorder:
         self._ep_dir = None
         self._ep_id = None
         return ep_dir
+
+    def discard_episode(self, reason: str = "") -> None:
+        """丢弃当前 episode：停止接收帧、排空队列后删掉整个 episode 目录，不写 meta.json。
+
+        用于「只保存成功数据」的场景(接管脚本按 q 放弃本条)。与 end_episode 的区别：
+        不落 meta.json、不进 episode_success.csv、物理删除目录，事后目录里不留半条数据。
+        必须先排空 writer 队列再删,否则 writer 线程可能在删除后又往回写、重建残目录。
+        """
+        if self._ep_dir is None:
+            return
+        ep_dir, ep_id = self._ep_dir, self._ep_id
+        self._accepting = False
+        self._drain(timeout=30.0)   # 等 writer 把在途帧写完(或队列空),避免删后重建
+        try:
+            import shutil
+            shutil.rmtree(ep_dir, ignore_errors=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"[rollout][WARN] 丢弃 episode {ep_id} 删目录失败: {e!r}")
+        print(f"[rollout] discard episode {ep_id}: reason={reason}（已删除，不保存）")
+        self._ep_dir = None
+        self._ep_id = None
 
     def close(self) -> None:
         """停止 writer 线程（应在 end_episode 之后调用）。"""
