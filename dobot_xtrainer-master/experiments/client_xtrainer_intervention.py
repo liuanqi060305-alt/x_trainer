@@ -77,6 +77,9 @@ FLAG_BOTH = np.array([1, 1])
 # 见 _send()：从臂不动的过渡帧动作恒定，是训练垃圾数据，跳过录制。
 RECORDED_SOURCES = ("vla", "human")
 
+# 14 维里的 12 个手臂关节索引(排除夹爪 6/13)，用于死静止判断只比关节。
+_ARM_JOINT_IDX = [k for k in range(14) if k not in (LEFT_GRIPPER_IDX, RIGHT_GRIPPER_IDX)]
+
 
 @dataclass
 class Args:
@@ -129,6 +132,11 @@ class Args:
     project_name: str = "human_intervention_data"
     record_queue_size: int = 32
     writer_threads: int = 2
+    # 死静止帧过滤：相邻录制帧「关节位移 < static_joint_eps 且 夹爪变化 < static_gripper_eps」
+    # 视作没动，不录（省掉遥操作/推理里手停住那几秒的冗余帧）。与上一"已录帧"比，不是上一
+    # 下发帧，故恢复移动的首帧不会被漏。设 0 关闭过滤。真机实测死静止段位移≈0.0000。
+    static_joint_eps: float = 0.002      # rad(~0.11°)
+    static_gripper_eps: float = 0.02     # 夹爪归一化[0,1]
 
 
 class InterventionRuntime:
@@ -158,6 +166,27 @@ class InterventionRuntime:
         self.intervention_events: list[Dict[str, Any]] = []
         self._current_intervention_start_step: Optional[int] = None
         self.step_count = 0  # 当前 episode 的总控制步(含不录的保持帧)
+        # 死静止过滤：记上一条「真正录进去」的动作，用于判断当前帧相对它有没有动。
+        # 必须与"上一录帧"比而非"上一下发帧"，否则停住几秒后恢复移动的首帧会被误判为没动。
+        self._last_recorded_action: Optional[np.ndarray] = None
+
+    def _is_static(self, action: np.ndarray) -> bool:
+        """当前动作相对「上一条已录帧」是否死静止（关节和夹爪都几乎没动）。
+
+        与上一"已录帧"比而非上一"下发帧"：这样一段停住的帧全部被判静止跳过，而恢复
+        移动的首帧因为和"停之前那帧"比、位移够大，不会被误判漏掉。eps=0 时永不静止。
+        """
+        if self._last_recorded_action is None:
+            return False   # 本条第一帧一定录
+        if self.args.static_joint_eps <= 0:
+            return False   # 关闭过滤
+        a = np.asarray(action, dtype=np.float32)
+        prev = self._last_recorded_action
+        joint_move = float(np.abs(a[_ARM_JOINT_IDX] - prev[_ARM_JOINT_IDX]).max())
+        grip_move = max(abs(float(a[LEFT_GRIPPER_IDX] - prev[LEFT_GRIPPER_IDX])),
+                        abs(float(a[RIGHT_GRIPPER_IDX] - prev[RIGHT_GRIPPER_IDX])))
+        return (joint_move < self.args.static_joint_eps
+                and grip_move < self.args.static_gripper_eps)
 
     def _rec_frame(self) -> int:
         """当前已录制帧数(= 下一个将写入的 pkl 帧号)。
@@ -183,7 +212,9 @@ class InterventionRuntime:
         # 过渡帧——对齐期搬主手(align_hold)、锚定前等待、异常保持、交还 settle(handoff_settle)
         # ——从臂钉着不动、动作恒定，是训练垃圾数据，一律不录（RECORDED_SOURCES 白名单）。
         # 跳过 add_frame 的帧不占 recorder 帧号，故保留帧天然连续编号(0,1,2,...)。
-        record_this = action_source in RECORDED_SOURCES
+        # 死静止过滤：即便来源是 vla/human，若相对上一录帧关节和夹爪都几乎没动
+        # （遥操作/推理里手停住那几秒），也不录——纯冗余帧会让策略学到"倾向不动"。
+        record_this = action_source in RECORDED_SOURCES and not self._is_static(action)
         # 先记录（obs 此刻仍是施加 action 之前的状态，与纯 VLA 脚本时序一致）
         if record_this and self.recorder is not None and self.recorder.recording:
             # 扩展 obs 字段：接管状态、动作来源、intervention_id
@@ -207,6 +238,8 @@ class InterventionRuntime:
             if image_top is None or image_left is None or image_right is None:
                 raise RuntimeError("Camera frames not ready yet")
             self.recorder.add_frame(extended_obs, action, (image_top, image_left, image_right))
+            # 更新"上一录帧"基准（死静止判断用），只在真正录了才更新
+            self._last_recorded_action = np.asarray(action, dtype=np.float32).copy()
 
         # 再下发
         self.obs = self.env.step(action, FLAG_BOTH)
@@ -628,6 +661,7 @@ class InterventionRuntime:
         la[RIGHT_GRIPPER_IDX] = 1.0
         self.last_action = la
         self.obs = fresh_obs(self.env, la)
+        self._last_recorded_action = None   # 死静止基准清零，本条第一帧必录
         if self.recorder is not None:
             self.recorder.start_episode()
         self.sm.transition_to(ControlMode.VLA_CONTROL)
