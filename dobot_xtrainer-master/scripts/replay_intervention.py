@@ -99,31 +99,33 @@ def make_bar(idxs, labels, fullw):
     return bar
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("traj_dir", help="episode 目录")
-    ap.add_argument("--fps", type=float, default=10.0, help="帧率(默认10, 对齐 control_hz)")
-    ap.add_argument("--out", default=None, help="输出 mp4 路径")
-    args = ap.parse_args()
+def render_labeled_video(traj_dir, fps=10.0, out=None, verbose=True):
+    """给一条 episode 目录生成带接管标注的 mp4。返回输出路径(无帧则返回 None)。
 
-    traj_dir = args.traj_dir.rstrip("/")
-    out_path = args.out or os.path.join(traj_dir, "replay_labeled.mp4")
+    可被脚本 main 调用，也可被录制脚本在按 s 存盘后自动调用（见
+    client_xtrainer_intervention._end_or_discard_episode）。
+    """
+    traj_dir = traj_dir.rstrip("/")
+    out_path = out or os.path.join(traj_dir, "replay_labeled.mp4")
     idxs = frame_indices(traj_dir)
     if not idxs:
-        raise SystemExit(f"[ERROR] {traj_dir} 下没有帧")
+        if verbose:
+            print(f"[replay_intervention][WARN] {traj_dir} 下没有帧，跳过")
+        return None
 
     labels = load_labels(traj_dir, idxs)
     n_human = sum(labels[i][0] for i in idxs)
     fullw = W * len(CAMS)
 
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    writer = cv2.VideoWriter(out_path, fourcc, args.fps, (fullw, H + BAR_H))
+    writer = cv2.VideoWriter(out_path, fourcc, fps, (fullw, H + BAR_H))
     if not writer.isOpened():
-        raise SystemExit(f"[ERROR] 无法创建视频: {out_path}")
+        raise RuntimeError(f"无法创建视频: {out_path}")
 
-    print(f"[replay_intervention] {traj_dir}")
-    print(f"  帧数={len(idxs)}  人接管={n_human}  VLA={len(idxs)-n_human}  "
-          f"fps={args.fps}  -> {out_path}")
+    if verbose:
+        print(f"[replay_intervention] {traj_dir}")
+        print(f"  帧数={len(idxs)}  人接管={n_human}  VLA={len(idxs)-n_human}  "
+              f"fps={fps}  -> {out_path}")
 
     bar = make_bar(idxs, labels, fullw)
     for pos, i in enumerate(idxs):
@@ -134,10 +136,21 @@ def main():
         cv2.line(b, (cur, 0), (cur, BAR_H), (255, 255, 255), 2)
         frame = np.concatenate([canvas, b], axis=0)
         writer.write(frame)
-        if pos % 100 == 0:
+        if verbose and pos % 100 == 0:
             print(f"  写入 {pos}/{len(idxs)}")
     writer.release()
-    print(f"[replay_intervention] 完成: {out_path}")
+    if verbose:
+        print(f"[replay_intervention] 完成: {out_path}")
+    return out_path
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("traj_dir", help="episode 目录")
+    ap.add_argument("--fps", type=float, default=10.0, help="帧率(默认10, 对齐 control_hz)")
+    ap.add_argument("--out", default=None, help="输出 mp4 路径")
+    args = ap.parse_args()
+    render_labeled_video(args.traj_dir, fps=args.fps, out=args.out)
 
 
 if __name__ == "__main__":

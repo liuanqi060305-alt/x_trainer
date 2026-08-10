@@ -137,6 +137,9 @@ class Args:
     # 下发帧，故恢复移动的首帧不会被漏。设 0 关闭过滤。真机实测死静止段位移≈0.0000。
     static_joint_eps: float = 0.002      # rad(~0.11°)
     static_gripper_eps: float = 0.02     # 夹爪归一化[0,1]
+    # 按 s 存盘成功后自动生成带 0/1 接管标注的回放视频(replay_labeled.mp4)。
+    # 在 IDLE 暂停态生成，阻塞几秒；失败不影响数据。--no-auto-video 关闭。
+    auto_video: bool = True
 
 
 class InterventionRuntime:
@@ -633,10 +636,19 @@ class InterventionRuntime:
                 "recorded_frames": self._rec_frame(),
                 "intervention_events": list(self.intervention_events),
             }
-            self.recorder.end_episode(success=success, reason=reason, extra_meta=extra)
+            ep_dir = self.recorder.end_episode(success=success, reason=reason, extra_meta=extra)
             print(f"[recorder] 已保存本条，控制步 {self.step_count}，"
                   f"录制帧 {self._rec_frame()}，"
                   f"{len(self.intervention_events)} 次接管")
+            # 自动生成带 0/1 接管标注的回放视频（存盘后、IDLE 暂停态，阻塞几秒无妨）。
+            # 视频失败不影响数据本身，包 try 兜住。fps 对齐 control_hz。
+            if self.args.auto_video and ep_dir is not None:
+                try:
+                    from scripts.replay_intervention import render_labeled_video
+                    out = render_labeled_video(ep_dir, fps=self.args.control_hz, verbose=False)
+                    print(f"[recorder] 已自动生成标注视频: {out}")
+                except Exception as e:  # noqa: BLE001
+                    print(f"[recorder][WARN] 自动生成视频失败（数据已存,不影响）: {e!r}")
 
     def _enter_idle(self) -> None:
         """回暂停态：清本条计数/事件，等操作员摆好工件按 r 开始下一条。"""
