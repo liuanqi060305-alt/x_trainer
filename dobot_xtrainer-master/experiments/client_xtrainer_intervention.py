@@ -10,8 +10,11 @@
 接管设备：Dynamixel leader arm（主手）。触发：键盘（输字母+回车）。
 接管期间暂停 VLA 推理。接管进入要求人先手动对齐（避免主从姿态差大时从手猛跳）。
 
-【阶段2 范围】三态切换 VLA↔ALIGN↔HUMAN + 最小可用 HANDOFF_BACK。
-    完整安全交还（阶段4）、干预日志（阶段6）、异常兜底（阶段7）后续增强。
+【实施进度】阶段1-4 完成：状态机（阶段1）、三态切换+增量映射（阶段2）、接管开始
+    清空队列+钉住位置（阶段3）、完整安全交还7+1步+首帧大增量保护（阶段4）。
+    阶段5：VLA 历史/旧结果处理（本项目 openpi 无状态，reset_history /
+    invalidate_pending 均 no-op，见 vla_adapter.py 模块 docstring）。
+    待实现：干预日志（阶段6）、异常兜底（阶段7）、真机完整测试（阶段8）。
 
 【真机低速】务必先在 launch_nodes 侧把 SpeedFactor 调低，并用 --control_hz 降频。
 所有动作下发集中在 _send() 单一出口，VLA 与人工动作共用同一 SafetyFilter。
