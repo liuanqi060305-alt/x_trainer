@@ -116,10 +116,13 @@ class Args:
     # no-op 占位：本项目 VLA 无状态，交还不需要真正 reset history（见 vla_adapter）
     reset_vla_history_after_intervention: bool = True
 
-    # ---- VLA rollout 录制（接管版，扩展字段见阶段6）----
-    record: bool = False
+    # ---- 人工接管数据录制（专属固定目录）----
+    # record 默认 True：因为只有按 s 的成功条才落盘，q/x/e/Ctrl-C 全丢弃，默认开录
+    # 无副作用（不会产生垃圾目录），省得每次忘加 --record。彻底不录用 --no-record。
+    record: bool = True
+    # 固定存到 <仓库根>/datasets/human_intervention_data/，独立于纯 VLA 的 my_task_rollout。
     save_data_path: str = str(Path(__file__).parent.parent.parent) + "/datasets/"
-    project_name: str = "vla_intervention_rollout"
+    project_name: str = "human_intervention_data"
     record_queue_size: int = 32
     writer_threads: int = 2
 
