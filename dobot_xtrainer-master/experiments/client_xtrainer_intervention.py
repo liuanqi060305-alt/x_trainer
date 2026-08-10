@@ -195,6 +195,9 @@ class InterventionRuntime:
                                                         ControlMode.HUMAN_CONTROL,
                                                         ControlMode.HANDOFF_BACK),
                 "intervention_id": self.mgr.intervention_id,
+                # is_human: 显式 0/1 标签，1=人接管(human)、0=VLA自主(vla)。等价于
+                # action_source=="human"，但存成 int 方便下游训练直接当监督信号读。
+                "is_human": int(action_source == "human"),
                 "proposed_vla_action": proposed_vla_action,
                 "human_action": human_action,
                 "executed_action": action.copy(),
