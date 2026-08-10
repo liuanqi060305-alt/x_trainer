@@ -119,6 +119,10 @@ class Args:
     # 首帧大增量保护（交还后重新推理的第一帧可能与人工结束位姿差很大）
     large_delta_rad: float = 0.5  # 首帧关节增量门限（rad），超过则 move_slowly
     confirm_large_delta: bool = False  # 接管脚本有 stdin 监听线程，关闭交互式确认（同纯 VLA 录制模式）
+    # VLA 动作单步增量限幅（rad）：防 VLA 抽风输出跳变很大但仍在绝对限位内的 action，
+    # 单帧猛弹。每个手臂关节本步增量裁到 ±该值。真机 VLA 正常单步中位<1°、P90~4°，
+    # 设 0.3rad(~17°) 远宽于正常、只拦异常大跳。设 0 关闭（退回旧行为，不推荐）。
+    vla_max_step_rad: float = 0.3
 
     # no-op 占位：本项目 VLA 无状态，交还不需要真正 reset history（见 vla_adapter）
     reset_vla_history_after_intervention: bool = True
@@ -324,7 +328,8 @@ class InterventionRuntime:
         if action is None:
             return
         try:
-            safe, triggered = self.safety.filter_vla_action(action)
+            # 传 last_action：VLA 动作也过单步增量限幅，防 VLA 抽风输出大跳单帧猛弹
+            safe, triggered = self.safety.filter_vla_action(action, self.last_action)
         except ValueError as e:
             # NaN/Inf 或形状异常：filter 内 _finite_or_raise 抛 ValueError → 急停
             print(f"[VLA][ERROR] 动作过滤异常: {e!r}")
@@ -334,7 +339,7 @@ class InterventionRuntime:
         if triggered:
             self._emergency("VLA 动作触发限位")
             return
-        # VLA_CONTROL: proposed_vla_action == executed_action, human_action = None
+        # VLA_CONTROL: proposed_vla_action 记 VLA 原始输出(限幅前)，executed=safe(限幅后)
         self._send(safe, action_source="vla", proposed_vla_action=action, human_action=None)
 
     def _step_align(self) -> None:

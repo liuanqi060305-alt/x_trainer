@@ -25,6 +25,8 @@ from experiments.client_xtrainer_dual import (
     clip_gripper,
     trigger_protection_stop,
     STATE_DIM,
+    LEFT_GRIPPER_IDX,
+    RIGHT_GRIPPER_IDX,
 )
 from scripts.manipulate_utils import servo_action_check
 
@@ -51,9 +53,33 @@ class SafetyFilter:
         return a
 
     # ---------- VLA 动作过滤 ----------
-    def filter_vla_action(self, action: np.ndarray):
-        """VLA 动作：夹爪限幅 + 限位检查。返回 (safe_action, triggered)。"""
+    def filter_vla_action(self, action: np.ndarray, last_action=None):
+        """VLA 动作：单步增量限幅（防 VLA 抽风猛弹）+ 夹爪限幅 + 限位检查。
+
+        关键安全网（真机发现 VLA 会偶发输出跳变很大但仍在绝对限位内的 action，
+        check_safety 拦不住 → 单帧猛弹）：传入 last_action 时，对每个手臂关节把本步
+        增量裁剪到 ±vla_max_step_rad 以内（夹爪不限，可瞬间开合）。裁剪是逐关节 clamp
+        而非停机——VLA 采集不因偶发大动作中断整条，只是那一帧走小一点、朝目标缓行。
+        返回 (safe_action, triggered)：triggered 仅由 check_safety 决定。
+        调用方应记 executed_action=返回值、proposed_vla_action=原始 action（数据仍诚实）。
+        """
         a = self._finite_or_raise(action, "vla")
+        max_step = getattr(self._args, "vla_max_step_rad", 0.0)
+        if last_action is not None and max_step and max_step > 0:
+            prev = np.asarray(last_action, dtype=np.float32).reshape(-1)
+            delta = a - prev
+            clamped = 0
+            for j in range(STATE_DIM):
+                if j in (LEFT_GRIPPER_IDX, RIGHT_GRIPPER_IDX):
+                    continue   # 夹爪不做增量限幅
+                if abs(delta[j]) > max_step:
+                    a[j] = prev[j] + np.sign(delta[j]) * max_step
+                    clamped += 1
+            if clamped:
+                mx = float(np.abs(delta[[k for k in range(STATE_DIM)
+                                        if k not in (LEFT_GRIPPER_IDX, RIGHT_GRIPPER_IDX)]]).max())
+                print(f"[Safety][VLA] 单步增量过大，已限幅 {clamped} 个关节 "
+                      f"(最大跳 {mx:.3f}rad/{np.rad2deg(mx):.1f}°, 门限 {max_step:.3f}rad)")
         a = clip_gripper(a)
         triggered = check_safety(self._env, a, self._args)
         return a, bool(triggered)
