@@ -42,6 +42,7 @@ from dobot_control.robots.robot_node import ZMQClientRobot
 from experiments.client_xtrainer_dual import (
     start_cameras, build_observation, reset_to_start, to_ws, fresh_obs,
     LEFT_GRIPPER_IDX, RIGHT_GRIPPER_IDX, STATE_DIM,
+    clip_gripper, move_slowly,
 )
 
 from experiments.intervention.control_state_machine import (
@@ -90,6 +91,10 @@ class Args:
     # 工作空间 Z 下限（mm），沿用纯 VLA 脚本
     left_z_min: float = 30.0
     right_z_min: float = 30.0
+
+    # 首帧大增量保护（交还后重新推理的第一帧可能与人工结束位姿差很大）
+    large_delta_rad: float = 0.5  # 首帧关节增量门限（rad），超过则 move_slowly
+    confirm_large_delta: bool = False  # 接管脚本有 stdin 监听线程，关闭交互式确认（同纯 VLA 录制模式）
 
     # no-op 占位：本项目 VLA 无状态，交还不需要真正 reset history（见 vla_adapter）
     reset_vla_history_after_intervention: bool = True
@@ -205,38 +210,92 @@ class InterventionRuntime:
         self._send(safe)
 
     def _step_handoff(self) -> None:
-        """HANDOFF_BACK：清队列 → settle 保持 → 读新 obs → 重新推理 → 回 VLA。
+        """HANDOFF_BACK 完整 7 步安全交还（阶段4）：
 
-        阶段2 的最小可用版本；完整 7 步交还在阶段4 细化。
-        主手扭矩不由程序控制：交还前操作员应已用黄按钮锁定主手（否则松开的主手会垮）。
-        提示操作员在按 g 前先锁主手。
+        1. 锁主手扭矩（由操作员黄按钮控，程序不碰）；从手保持当前位姿不动
+        2. 清空本地 VLA 动作队列 + 任何接管前产生的动作
+        3. reset_history_if_supported() —— 本项目 VLA 无状态，no-op
+        4. 等稳定：关节速度是假数据（load-bearing 事实1），用固定 settle 保持
+        5. 读全新观测（禁止复用接管前 obs）
+        6. 用新 obs 重新推理，新 chunk 入已清空队列
+        7. 首帧大增量保护：chunk[0] 与当前位姿差太大则 move_slowly 插值过去
+        8. 清增量映射起点，记录接管结束，转回 VLA_CONTROL
+
+        主手扭矩由操作员黄按钮控制，程序不主动 lock（否则与黄按钮打架）。
+        提示操作员在按 g 前已用黄按钮锁定主手（否则松开的主手会因重力垮下）。
         """
-        print("[HANDOFF] 开始安全交还（请确认已用黄按钮锁定主手）")
-        dropped = self.vla.clear_action_queue()  # 1) 清空接管前的旧动作
-        self.vla.invalidate_pending()         # 过期结果失效（本项目 no-op）
-        if self.args.reset_vla_history_after_intervention:
-            self.vla.reset_history_if_supported()  # 3) 本项目 no-op
-        print(f"[HANDOFF] 清空旧动作 {dropped} 帧")
+        print("[HANDOFF] 开始安全交还（确认已用黄按钮锁定主手）")
 
-        # 4) 等稳定：关节速度是假数据，改用固定 settle 保持当前位姿（方案 load-bearing 事实1）
+        # 步骤 1：主手扭矩由黄按钮控，不动；从手保持当前位姿（钉住人工结束位）
+        # 步骤 2：清空接管前的旧动作
+        dropped = self.vla.clear_action_queue()
+        # 过期结果失效（本项目推理同步阻塞、接管期暂停推理，无飞行结果，no-op）
+        self.vla.invalidate_pending()
+        print(f"[HANDOFF] 已清空旧动作队列 {dropped} 帧")
+
+        # 步骤 3：reset VLA history（本项目 VLA 无状态，no-op，见 vla_adapter）
+        if self.args.reset_vla_history_after_intervention:
+            did_reset = self.vla.reset_history_if_supported()
+            if did_reset:
+                print("[HANDOFF] VLA 历史已重置")
+            # else: 本项目返回 False，静默跳过（日志已在阶段2注明是 no-op）
+
+        # 步骤 4：等稳定。关节速度是假数据（dobot.py 用位置填充），无法用速度判稳，
+        # 改用固定 settle 时长反复下发当前位姿（load-bearing 事实1，方案允许的兼容做法）
         settle_end = time.perf_counter() + self.args.handoff_settle_ms / 1000.0
+        settle_count = 0
         while time.perf_counter() < settle_end:
             self._hold()
             time.sleep(self.dt)
+            settle_count += 1
+        print(f"[HANDOFF] settle 保持 {settle_count} 帧 ({self.args.handoff_settle_ms:.0f} ms)")
 
-        # 5) 读全新观测（禁止复用接管前 obs）
+        # 步骤 5：读全新观测（禁止复用接管前 obs，确保 VLA 看到人工完成后的真实状态）
         self.obs = fresh_obs(self.env, self.last_action)
-        # 6) 用新 obs 重新推理，新 chunk 入已清空队列
+
+        # 步骤 6：用新 obs 重新推理，新 chunk 入已清空队列
         observation = build_observation(self.env, self.args, self.last_action)
         chunk = self.vla.predict(observation)
+        if chunk.shape[0] == 0:
+            print("[HANDOFF][WARN] VLA 返回空 chunk，无法继续，转 EMERGENCY_STOP")
+            self._emergency("交还后 VLA 推理返回空 chunk")
+            return
         self.vla.fill_queue(chunk, self.args.exe_chunk)
-        print(f"[HANDOFF] 基于最新状态重新推理，新 chunk {self.vla.queue_len()} 帧")
+        print(f"[HANDOFF] 基于最新状态重新推理，新 chunk {self.vla.queue_len()} 帧入队")
 
-        # 7) 交还完成
-        self.teleop.clear_anchor()   # 清除增量映射起点
+        # 步骤 7：首帧大增量保护（交还后人工结束位 vs VLA 首帧目标可能差很大，需防猛跳）
+        # 只在 joint 模式下检查（eef 模式未实现）。逻辑对齐 client_xtrainer_dual.py:544-568。
+        if self.args.state_mode == "joint":
+            first = clip_gripper(chunk[0].astype(np.float32))
+            delta = first - self.last_action
+            # 左臂 6 关节 + 右臂 6 关节，夹爪不算（夹爪可瞬间开合）
+            too_big = (max(abs(delta[0:6])) > self.args.large_delta_rad
+                       or max(abs(delta[7:13])) > self.args.large_delta_rad)
+            if too_big:
+                max_l = max(abs(delta[0:6]))
+                max_r = max(abs(delta[7:13]))
+                print(f"[HANDOFF] 首帧关节增量过大：左臂 {max_l:.3f} rad, 右臂 {max_r:.3f} rad "
+                      f"(门限 {self.args.large_delta_rad} rad)")
+                if self.args.confirm_large_delta:
+                    # 交互式确认（本脚本 stdin 已被监听线程占用，默认关闭）
+                    ans = input("Type 'y' + Enter to move_slowly & continue, else EMERGENCY_STOP: ")
+                    if ans.strip().lower() != 'y':
+                        self._emergency("交还首帧大增量，操作员拒绝")
+                        return
+                print("[HANDOFF] 用 move_slowly 插值到首帧目标（防猛跳）...")
+                move_slowly(self.env, self.last_action, first, max_steps=100)
+                self.last_action = first
+                self.obs = fresh_obs(self.env, self.last_action)
+                # 首帧已由 move_slowly 走完，从队列里弹掉（否则会重复执行）
+                self.vla.pop_action()
+                print(f"[HANDOFF] move_slowly 完成，队列剩余 {self.vla.queue_len()} 帧")
+
+        # 步骤 8：清增量映射起点，记录接管结束，转回 VLA_CONTROL
+        self.teleop.clear_anchor()
         self.mgr.end_intervention()
         self.sm.transition_to(ControlMode.VLA_CONTROL)
-        print("[HANDOFF] 交还完成 -> VLA_CONTROL")
+        print("[HANDOFF] 交还完成，VLA 已从人工完成后的状态继续推理 -> VLA_CONTROL")
+
 
     # ---------- 接管请求处理 ----------
     def _maybe_enter_intervention(self) -> bool:
