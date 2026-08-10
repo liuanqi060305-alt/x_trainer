@@ -73,6 +73,10 @@ from experiments.intervention.vla_adapter import VLAAdapter
 # 双臂都参与下发
 FLAG_BOTH = np.array([1, 1])
 
+# 只录「从臂在动」的动作来源；其余(align_hold/handoff_settle 等保持不动帧)不录。
+# 见 _send()：从臂不动的过渡帧动作恒定，是训练垃圾数据，跳过录制。
+RECORDED_SOURCES = ("vla", "human")
+
 
 @dataclass
 class Args:
@@ -153,7 +157,17 @@ class InterventionRuntime:
         # 接管事件记录（用于 episode 结束时写入 meta.json）
         self.intervention_events: list[Dict[str, Any]] = []
         self._current_intervention_start_step: Optional[int] = None
-        self.step_count = 0  # 当前 episode 的步数计数
+        self.step_count = 0  # 当前 episode 的总控制步(含不录的保持帧)
+
+    def _rec_frame(self) -> int:
+        """当前已录制帧数(= 下一个将写入的 pkl 帧号)。
+
+        intervention_events 的 start_step/end_step 用这个而非 step_count：因为不动帧
+        不录、被跳过，用录制帧号才能和实际落盘的 observation/<n>.pkl 一一对应。
+        """
+        if self.recorder is not None:
+            return self.recorder.frame_count
+        return self.step_count
 
     # ---------- 单一下发出口 ----------
     def _send(self, action: np.ndarray, action_source: str = "unknown",
@@ -165,8 +179,13 @@ class InterventionRuntime:
         proposed_vla_action: VLA 原始推理输出（接管期记录"如果不接管会做什么"）
         human_action: 人工遥操作输入（仅 HUMAN_CONTROL 有值）
         """
+        # 只录「从臂在动」的帧：vla(VLA自主) / human(人遥操)。其余都是从臂保持不动的
+        # 过渡帧——对齐期搬主手(align_hold)、锚定前等待、异常保持、交还 settle(handoff_settle)
+        # ——从臂钉着不动、动作恒定，是训练垃圾数据，一律不录（RECORDED_SOURCES 白名单）。
+        # 跳过 add_frame 的帧不占 recorder 帧号，故保留帧天然连续编号(0,1,2,...)。
+        record_this = action_source in RECORDED_SOURCES
         # 先记录（obs 此刻仍是施加 action 之前的状态，与纯 VLA 脚本时序一致）
-        if self.recorder is not None and self.recorder.recording:
+        if record_this and self.recorder is not None and self.recorder.recording:
             # 扩展 obs 字段：接管状态、动作来源、intervention_id
             extended_obs = self.obs.copy()
             extended_obs.update({
@@ -228,7 +247,7 @@ class InterventionRuntime:
             self.intervention_events.append({
                 "intervention_id": self.mgr.intervention_id,
                 "start_step": self._current_intervention_start_step,
-                "end_step": self.step_count,
+                "end_step": self._rec_frame(),
                 "start_mode": "VLA_CONTROL",
                 "end_mode": "EMERGENCY_STOP",
                 "aborted": True,
@@ -437,7 +456,7 @@ class InterventionRuntime:
             self.intervention_events.append({
                 "intervention_id": self.mgr.intervention_id,
                 "start_step": self._current_intervention_start_step,
-                "end_step": self.step_count,
+                "end_step": self._rec_frame(),
                 "start_mode": "VLA_CONTROL",
                 "end_mode": "HANDOFF_BACK",
             })
@@ -468,7 +487,7 @@ class InterventionRuntime:
         iid = self.mgr.begin_intervention()
 
         # 记录接管开始事件（用于 episode meta）
-        self._current_intervention_start_step = self.step_count
+        self._current_intervention_start_step = self._rec_frame()  # 录制帧号,对应 pkl
 
         # 1) 清空本地 VLA 动作队列
         dropped = self.vla.clear_action_queue()
@@ -550,7 +569,7 @@ class InterventionRuntime:
                 self.intervention_events.append({
                     "intervention_id": self.mgr.intervention_id,
                     "start_step": self._current_intervention_start_step,
-                    "end_step": self.step_count,
+                    "end_step": self._rec_frame(),
                     "start_mode": "VLA_CONTROL",
                     "end_mode": end_mode,
                     "aborted": (end_mode != "SUCCESS"),
@@ -572,11 +591,15 @@ class InterventionRuntime:
         else:
             extra = {
                 "final_state": self.sm.mode.name,
-                "total_steps": self.step_count,
+                # total_control_steps 含未录制的保持帧；实际落盘帧数见 meta 的 "frames"。
+                # intervention_events 的 start/end_step 是录制帧号，对应 observation/<n>.pkl。
+                "total_control_steps": self.step_count,
+                "recorded_frames": self._rec_frame(),
                 "intervention_events": list(self.intervention_events),
             }
             self.recorder.end_episode(success=success, reason=reason, extra_meta=extra)
-            print(f"[recorder] 已保存本条，共 {self.step_count} 步，"
+            print(f"[recorder] 已保存本条，控制步 {self.step_count}，"
+                  f"录制帧 {self._rec_frame()}，"
                   f"{len(self.intervention_events)} 次接管")
 
     def _enter_idle(self) -> None:
@@ -637,7 +660,7 @@ class InterventionRuntime:
                     self.intervention_events.append({
                         "intervention_id": self.mgr.intervention_id,
                         "start_step": self._current_intervention_start_step,
-                        "end_step": self.step_count,
+                        "end_step": self._rec_frame(),
                         "start_mode": "VLA_CONTROL",
                         "end_mode": "HUMAN_ALIGN",  # 对齐期放弃，未进 HUMAN_CONTROL
                         "aborted": True,
