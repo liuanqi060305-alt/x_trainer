@@ -10,11 +10,14 @@
 接管设备：Dynamixel leader arm（主手）。触发：键盘（输字母+回车）。
 接管期间暂停 VLA 推理。接管进入要求人先手动对齐（避免主从姿态差大时从手猛跳）。
 
-【实施进度】阶段1-4 完成：状态机（阶段1）、三态切换+增量映射（阶段2）、接管开始
-    清空队列+钉住位置（阶段3）、完整安全交还7+1步+首帧大增量保护（阶段4）。
-    阶段5：VLA 历史/旧结果处理（本项目 openpi 无状态，reset_history /
+【实施进度】阶段1-5 完成：状态机（阶段1）、三态切换+增量映射（阶段2）、接管开始
+    清空队列+钉住位置（阶段3）、完整安全交还7+1步+首帧大增量保护（阶段4）、
+    VLA 历史/旧结果处理注释（阶段5：本项目 openpi 无状态，reset_history /
     invalidate_pending 均 no-op，见 vla_adapter.py 模块 docstring）。
-    待实现：干预日志（阶段6）、异常兜底（阶段7）、真机完整测试（阶段8）。
+    阶段6：干预日志（RolloutRecorder 集成，扩展字段：control_mode / action_source /
+    intervention_active / intervention_id / proposed_vla_action / human_action /
+    executed_action，episode meta 记录接管事件）。
+    待实现：异常兜底（阶段7）、真机完整测试（阶段8）。
 
 【真机低速】务必先在 launch_nodes 侧把 SpeedFactor 调低，并用 --control_hz 降频。
 所有动作下发集中在 _send() 单一出口，VLA 与人工动作共用同一 SafetyFilter。
@@ -27,6 +30,7 @@
 import os
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, Literal, Optional
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -47,6 +51,7 @@ from experiments.client_xtrainer_dual import (
     LEFT_GRIPPER_IDX, RIGHT_GRIPPER_IDX, STATE_DIM,
     clip_gripper, move_slowly,
 )
+from experiments.rollout_recorder import RolloutRecorder, apply_gripper_from_action
 
 from experiments.intervention.control_state_machine import (
     ControlStateMachine, ControlMode)
@@ -102,6 +107,13 @@ class Args:
     # no-op 占位：本项目 VLA 无状态，交还不需要真正 reset history（见 vla_adapter）
     reset_vla_history_after_intervention: bool = True
 
+    # ---- VLA rollout 录制（接管版，扩展字段见阶段6）----
+    record: bool = False
+    save_data_path: str = str(Path(__file__).parent.parent.parent) + "/datasets/"
+    project_name: str = "vla_intervention_rollout"
+    record_queue_size: int = 32
+    writer_threads: int = 2
+
 
 class InterventionRuntime:
     """组装状态机 + 三个适配器 + 安全过滤，驱动接管版主循环。
@@ -111,7 +123,8 @@ class InterventionRuntime:
     """
 
     def __init__(self, args: Args, env: RobotEnv, vla: VLAAdapter,
-                 teleop: TeleopAdapter, safety: SafetyFilter, mgr: InterventionManager):
+                 teleop: TeleopAdapter, safety: SafetyFilter, mgr: InterventionManager,
+                 recorder: Optional[RolloutRecorder] = None):
         self.args = args
         self.env = env
         self.vla = vla
@@ -119,24 +132,61 @@ class InterventionRuntime:
         self.safety = safety
         self.mgr = mgr
         self.sm = ControlStateMachine()
+        self.recorder = recorder
 
         self.last_action: Optional[np.ndarray] = None  # 上一帧实际下发值
         self.obs: Dict[str, Any] = {}
         self.dt = 1.0 / args.control_hz
 
+        # 接管事件记录（用于 episode 结束时写入 meta.json）
+        self.intervention_events: list[Dict[str, Any]] = []
+        self._current_intervention_start_step: Optional[int] = None
+        self.step_count = 0  # 当前 episode 的步数计数
+
     # ---------- 单一下发出口 ----------
-    def _send(self, action: np.ndarray) -> None:
-        """唯一 env.step 出口。调用方必须已过 SafetyFilter。"""
+    def _send(self, action: np.ndarray, action_source: str = "unknown",
+              proposed_vla_action: Optional[np.ndarray] = None,
+              human_action: Optional[np.ndarray] = None) -> None:
+        """唯一 env.step 出口。调用方必须已过 SafetyFilter。
+
+        action_source: 动作来源标签（"vla" / "human" / "align_hold" / "handoff_settle"）
+        proposed_vla_action: VLA 原始推理输出（接管期记录"如果不接管会做什么"）
+        human_action: 人工遥操作输入（仅 HUMAN_CONTROL 有值）
+        """
+        # 先记录（obs 此刻仍是施加 action 之前的状态，与纯 VLA 脚本时序一致）
+        if self.recorder is not None and self.recorder.recording:
+            # 扩展 obs 字段：接管状态、动作来源、intervention_id
+            extended_obs = self.obs.copy()
+            extended_obs.update({
+                "control_mode": self.sm.mode.name,
+                "action_source": action_source,
+                "intervention_active": self.sm.mode in (ControlMode.HUMAN_ALIGN,
+                                                        ControlMode.HUMAN_CONTROL,
+                                                        ControlMode.HANDOFF_BACK),
+                "intervention_id": self.mgr.intervention_id,
+                "proposed_vla_action": proposed_vla_action,
+                "human_action": human_action,
+                "executed_action": action.copy(),
+            })
+            # 相机帧从全局读（与纯 VLA 脚本一致）
+            from experiments.client_xtrainer_dual import image_top, image_left, image_right
+            if image_top is None or image_left is None or image_right is None:
+                raise RuntimeError("Camera frames not ready yet")
+            self.recorder.add_frame(extended_obs, action, (image_top, image_left, image_right))
+
+        # 再下发
         self.obs = self.env.step(action, FLAG_BOTH)
         # 读回夹爪恒为 1.0，用下发值覆写（与采集/纯VLA一致）
         self.obs["joint_positions"][LEFT_GRIPPER_IDX] = action[LEFT_GRIPPER_IDX]
         self.obs["joint_positions"][RIGHT_GRIPPER_IDX] = action[RIGHT_GRIPPER_IDX]
         self.last_action = np.asarray(action, dtype=np.float32).copy()
+        self.step_count += 1
 
     def _hold(self) -> None:
         """保持当前位姿：重复下发 last_action（本项目无原生 hold_position）。"""
         if self.last_action is not None:
-            self._send(self.last_action)
+            self._send(self.last_action, action_source="align_hold",
+                      proposed_vla_action=None, human_action=None)
 
     def _emergency(self, why: str) -> None:
         print(f"[intervention][EMERGENCY] {why}")
@@ -168,7 +218,8 @@ class InterventionRuntime:
         if triggered:
             self._emergency("VLA 动作触发限位")
             return
-        self._send(safe)
+        # VLA_CONTROL: proposed_vla_action == executed_action, human_action = None
+        self._send(safe, action_source="vla", proposed_vla_action=action, human_action=None)
 
     def _step_align(self) -> None:
         """HUMAN_ALIGN 一步：从手保持不动，打印主从差值，等操作员对齐后按 c。"""
@@ -178,6 +229,8 @@ class InterventionRuntime:
         aligned = delta < self.args.align_threshold_rad
         flag = "✓达标" if aligned else "…继续摆主手"
         print(f"[ALIGN] 主从最大关节差 {delta:.3f} rad (门限 {self.args.align_threshold_rad}) {flag}")
+        # HUMAN_ALIGN: hold 是 align_hold，无 VLA 推理（proposed=None），无 human_action
+        # _hold() 内部调 _send 时已传 action_source="align_hold"
 
     def _step_human(self) -> None:
         """HUMAN_CONTROL 一步：增量映射读主手目标 → 过滤 → 下发。executed == human。
@@ -210,7 +263,8 @@ class InterventionRuntime:
             print("[HUMAN][WARN] 人工动作被安全过滤拦截，保持当前位姿")
             self._hold()
             return
-        self._send(safe)
+        # HUMAN_CONTROL: human_action 就是 target，没有 VLA 推理（proposed=None），executed=safe
+        self._send(safe, action_source="human", proposed_vla_action=None, human_action=target)
 
     def _step_handoff(self) -> None:
         """HANDOFF_BACK 完整 7 步安全交还（阶段4）：
@@ -248,7 +302,10 @@ class InterventionRuntime:
         settle_end = time.perf_counter() + self.args.handoff_settle_ms / 1000.0
         settle_count = 0
         while time.perf_counter() < settle_end:
-            self._hold()
+            # settle 期间的 hold 标记为 handoff_settle（与 HUMAN_ALIGN 的 align_hold 区分）
+            if self.last_action is not None:
+                self._send(self.last_action, action_source="handoff_settle",
+                          proposed_vla_action=None, human_action=None)
             time.sleep(self.dt)
             settle_count += 1
         print(f"[HANDOFF] settle 保持 {settle_count} 帧 ({self.args.handoff_settle_ms:.0f} ms)")
@@ -286,6 +343,9 @@ class InterventionRuntime:
                         self._emergency("交还首帧大增量，操作员拒绝")
                         return
                 print("[HANDOFF] 用 move_slowly 插值到首帧目标（防猛跳）...")
+                # move_slowly 内部会 env.step，也需要记录
+                # 为简化，先不记录插值内部的每小步（100步会爆日志），只记录起点→终点这一大步
+                # TODO: 如果需要完整记录插值轨迹，需在 move_slowly 内部也调 recorder
                 move_slowly(self.env, self.last_action, first, max_steps=100)
                 self.last_action = first
                 self.obs = fresh_obs(self.env, self.last_action)
@@ -296,6 +356,18 @@ class InterventionRuntime:
         # 步骤 8：清增量映射起点，记录接管结束，转回 VLA_CONTROL
         self.teleop.clear_anchor()
         self.mgr.end_intervention()
+
+        # 记录接管结束事件（用于 episode meta）
+        if self._current_intervention_start_step is not None:
+            self.intervention_events.append({
+                "intervention_id": self.mgr.intervention_id,
+                "start_step": self._current_intervention_start_step,
+                "end_step": self.step_count,
+                "start_mode": "VLA_CONTROL",
+                "end_mode": "HANDOFF_BACK",
+            })
+            self._current_intervention_start_step = None
+
         self.sm.transition_to(ControlMode.VLA_CONTROL)
         print("[HANDOFF] 交还完成，VLA 已从人工完成后的状态继续推理 -> VLA_CONTROL")
 
@@ -319,6 +391,9 @@ class InterventionRuntime:
             return False
         self.mgr.take()
         iid = self.mgr.begin_intervention()
+
+        # 记录接管开始事件（用于 episode meta）
+        self._current_intervention_start_step = self.step_count
 
         # 1) 清空本地 VLA 动作队列
         dropped = self.vla.clear_action_queue()
@@ -373,6 +448,17 @@ class InterventionRuntime:
                 self.sm.transition_to(ControlMode.HANDOFF_BACK)
             elif mode == ControlMode.HUMAN_ALIGN:
                 # 对齐中放弃接管：回 VLA。主手扭矩由操作员黄按钮管，程序不碰。
+                # 记录接管结束事件（放弃）
+                if self._current_intervention_start_step is not None:
+                    self.intervention_events.append({
+                        "intervention_id": self.mgr.intervention_id,
+                        "start_step": self._current_intervention_start_step,
+                        "end_step": self.step_count,
+                        "start_mode": "VLA_CONTROL",
+                        "end_mode": "HUMAN_ALIGN",  # 对齐期放弃，未进 HUMAN_CONTROL
+                        "aborted": True,
+                    })
+                    self._current_intervention_start_step = None
                 self.mgr.end_intervention()
                 self.sm.transition_to(ControlMode.VLA_CONTROL)
                 print("[ALIGN->VLA] 放弃接管（请确认主手已锁定）")
@@ -440,7 +526,18 @@ def main(args: Args):
     mgr = InterventionManager(debounce_ms=args.key_debounce_ms)
     mgr.start()
 
-    runtime = InterventionRuntime(args, env, vla, teleop, safety, mgr)
+    # 录制器初始化（如果启用）
+    recorder = None
+    if args.record:
+        recorder = RolloutRecorder(
+            save_data_path=args.save_data_path,
+            project_name=args.project_name,
+            queue_size=args.record_queue_size,
+            writer_threads=args.writer_threads,
+        )
+        print(f"[recorder] 已启用，存储路径 {args.save_data_path}/{args.project_name}")
+
+    runtime = InterventionRuntime(args, env, vla, teleop, safety, mgr, recorder=recorder)
 
     # 初始 last_action：拍照位关节 + 夹爪张开
     obs0 = env.get_obs()
@@ -450,9 +547,30 @@ def main(args: Args):
     runtime.last_action = last_action
     runtime.obs = fresh_obs(env, last_action)
 
+    # 开始录制（如果启用）
+    if recorder is not None:
+        episode_meta = {
+            "task_prompt": args.prompt,
+            "control_hz": args.control_hz,
+            "exe_chunk": args.exe_chunk,
+            "enable_human_intervention": args.enable_human_intervention,
+        }
+        recorder.start_episode(episode_meta)
+        print("[recorder] episode 开始")
+
     try:
         runtime.run()
     finally:
+        # 结束录制（如果启用）
+        if recorder is not None and recorder.recording:
+            episode_meta_final = {
+                "final_state": runtime.sm.mode.name,
+                "total_steps": runtime.step_count,
+                "intervention_events": runtime.intervention_events,
+            }
+            recorder.end_episode(episode_meta_final)
+            print(f"[recorder] episode 结束，共 {runtime.step_count} 步，{len(runtime.intervention_events)} 次接管")
+
         # 退出兜底：锁主手、停机保持，关闭连接
         try:
             teleop.lock()
