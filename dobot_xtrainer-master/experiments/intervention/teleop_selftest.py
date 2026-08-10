@@ -42,6 +42,7 @@ class Args:
     drive: bool = False           # 真机低速跟随（需 --with-follower）
     unlock: bool = False          # 档位1：先松开主手扭矩，好让人徒手掰动主手验证读数是活的
     button_test: bool = False     # 黄按钮测试：启动监听线程，短按黄按钮验证解锁/锁定切换
+    raw_keys: bool = False        # 原始按键诊断：只读 get_keys()，打印 [2,3] 原始值与变化沿，不切扭矩
     align_threshold_rad: float = 0.45  # 真机实测徒手对齐到 0.1 不现实，放宽到 0.45rad(~26°)
     control_hz: float = 10.0
     robot_port: int = 6001
@@ -217,7 +218,57 @@ def run_button_test(teleop: TeleopAdapter):
         print("[button-test] 已恢复锁定双手")
 
 
+def run_raw_keys(teleop: TeleopAdapter):
+    """原始按键诊断：只读 get_keys()，不启动监听线程、不切扭矩、不动机械臂。
+
+    区分黄按钮失灵的两种根因：
+      - 按黄按钮时，某手的 ButtonA 列（第0列）应从 1 变 0（按下）再回 1（松开）；
+        若能看到 1->0->1，说明读数正常，问题在 set_torque（扭矩不生效）。
+      - 若无论怎么按第0列都恒为 1（或读数根本不变 / 报错），说明 get_keys() 没读到
+        按钮，问题在硬件/串口/驱动，与 set_torque 无关。
+    get_keys() 返回 [2,3]：[左,右] × [ButtonA, ButtonB, sensor]。Ctrl-C 停止。
+    """
+    print("[raw-keys] 只读 get_keys()+关节+读线程存活。不切扭矩、不动机械臂。Ctrl-C 停止。")
+    print("[raw-keys] 请：先【掰动主手】看 joint0 是否变（验证读线程活着），再【短按黄按钮】看 ButtonA 是否 1->0。")
+    # 探底层读线程存活状态：driver 在 BimanualAgent -> DobotAgent._robot._driver
+    def _threads_alive():
+        alive = []
+        for ag in (teleop._agent.agent_left, teleop._agent.agent_right):
+            drv = getattr(ag._robot, "_driver", None)
+            th = getattr(drv, "_reading_thread", None)
+            alive.append(bool(th and th.is_alive()))
+        return alive
+    last = None
+    try:
+        while True:
+            try:
+                keys = np.asarray(teleop.read_keys())
+                joints = teleop.read_action()
+            except Exception as e:
+                print(f"[raw-keys][ERR] 读取抛异常: {e!r}")
+                time.sleep(0.2)
+                continue
+            flat = keys.reshape(-1)
+            changed = "" if (last is not None and np.array_equal(flat, last)) else "  <== 按键变化"
+            la, ra = int(keys[0, 0]), int(keys[1, 0])
+            l_alive, r_alive = _threads_alive()
+            print(f"[raw-keys] L_ButtonA={la} R_ButtonA={ra} | 读线程L={'活' if l_alive else '死'} "
+                  f"R={'活' if r_alive else '死'} | joint0(左)={joints[0]:+.3f} joint7(右)={joints[7]:+.3f}"
+                  f" | keys={flat.tolist()}{changed}")
+            last = flat
+            time.sleep(0.15)
+    except KeyboardInterrupt:
+        print("\n[raw-keys] 结束")
+
+
 def main(args: Args):
+    if args.raw_keys:
+        print("[selftest] 连接 leader arm（原始按键诊断，不启监听线程）...")
+        teleop = TeleopAdapter(enable_button_monitor=False)
+        print("[selftest] leader arm 连接成功")
+        run_raw_keys(teleop)
+        return
+
     if args.drive and not args.with_follower:
         print("[selftest] --drive 需要 --with-follower")
         return
