@@ -17,7 +17,11 @@
     阶段6：干预日志（RolloutRecorder 集成，扩展字段：control_mode / action_source /
     intervention_active / intervention_id / proposed_vla_action / human_action /
     executed_action，episode meta 记录接管事件）。
-    待实现：异常兜底（阶段7）、真机完整测试（阶段8）。
+    阶段7：异常兜底 —— VLA 推理失败/超时、从手 ZMQ 通信故障、NaN/Inf、录制写盘
+    故障、主手瞬时读取失败，均在合适层级捕获：可恢复的（对齐期主手读失败）跳过本
+    周期，不可恢复的（推理/通信故障）先 _hold_safe 冻结再 _emergency 停机退出。
+    主循环有最后一道 try 兜底，急停路径本身防二次抛异常（_hold_safe / _emergency）。
+    待实现：真机完整测试（阶段8）。
 
 【真机低速】务必先在 launch_nodes 侧把 SpeedFactor 调低，并用 --control_hz 降频。
 所有动作下发集中在 _send() 单一出口，VLA 与人工动作共用同一 SafetyFilter。
@@ -188,10 +192,41 @@ class InterventionRuntime:
             self._send(self.last_action, action_source="align_hold",
                       proposed_vla_action=None, human_action=None)
 
+    def _hold_safe(self) -> None:
+        """急停前的兜底保持：尽力冻结当前位姿，但绝不再抛异常。
+
+        与 _hold 的区别：_hold 会因 env.step 通信故障再抛，而急停路径上通信可能
+        正是故障源，所以这里吞掉异常——目的只是「尽量别继续动」，停机由 _emergency 负责。
+        """
+        try:
+            self._hold()
+        except Exception as e:  # noqa: BLE001
+            print(f"[intervention][WARN] 急停前保持位姿失败（通信可能已断）: {e!r}")
+
     def _emergency(self, why: str) -> None:
+        """转 EMERGENCY_STOP 并尝试停机。急停本身也要防异常：通信已断时
+        trigger_protection_stop 的 set_do_status 可能再抛，不能让它盖住原始故障。
+        """
         print(f"[intervention][EMERGENCY] {why}")
-        self.sm.transition_to(ControlMode.EMERGENCY_STOP)
-        self.safety.emergency_stop()
+        # 幂等：已在急停态就不重复转移（transition_to 对同态是 no-op，这里显式记一笔原因）
+        if self.sm.mode != ControlMode.EMERGENCY_STOP:
+            self.sm.transition_to(ControlMode.EMERGENCY_STOP)
+        try:
+            self.safety.emergency_stop()   # 红灯 + 停机
+        except Exception as e:  # noqa: BLE001 - 停机兜底不得再抛
+            print(f"[intervention][EMERGENCY][WARN] 停机指令下发失败（通信可能已断）: {e!r}")
+        # 记录急停事件（若正处于一次接管中，补一条结束事件，便于日志还原）
+        if self._current_intervention_start_step is not None:
+            self.intervention_events.append({
+                "intervention_id": self.mgr.intervention_id,
+                "start_step": self._current_intervention_start_step,
+                "end_step": self.step_count,
+                "start_mode": "VLA_CONTROL",
+                "end_mode": "EMERGENCY_STOP",
+                "aborted": True,
+                "reason": why,
+            })
+            self._current_intervention_start_step = None
 
     def _sleep_rest(self, t0: float) -> None:
         rest = self.dt - (time.perf_counter() - t0)
@@ -206,15 +241,30 @@ class InterventionRuntime:
             return
 
         if not self.vla.has_actions():
-            observation = build_observation(self.env, self.args, self.last_action)
-            chunk = self.vla.predict(observation)
+            # VLA 推理异常/超时（WebSocket 断开、服务端错误、返回 NaN 等）：不冒然下发，
+            # 保持当前位姿并急停（方案 §8 通信超时）。推理只在队列空时发生，此处捕获即可。
+            try:
+                observation = build_observation(self.env, self.args, self.last_action)
+                chunk = self.vla.predict(observation)
+            except Exception as e:  # noqa: BLE001
+                print(f"[VLA][ERROR] 推理失败: {e!r}")
+                self._hold_safe()
+                self._emergency(f"VLA 推理失败: {e!r}")
+                return
             self.vla.fill_queue(chunk, self.args.exe_chunk)
             print(f"[VLA] 新 chunk 入队 {self.vla.queue_len()} 帧")
 
         action = self.vla.pop_action()
         if action is None:
             return
-        safe, triggered = self.safety.filter_vla_action(action)
+        try:
+            safe, triggered = self.safety.filter_vla_action(action)
+        except ValueError as e:
+            # NaN/Inf 或形状异常：filter 内 _finite_or_raise 抛 ValueError → 急停
+            print(f"[VLA][ERROR] 动作过滤异常: {e!r}")
+            self._hold_safe()
+            self._emergency(f"VLA 动作异常: {e!r}")
+            return
         if triggered:
             self._emergency("VLA 动作触发限位")
             return
@@ -223,9 +273,15 @@ class InterventionRuntime:
 
     def _step_align(self) -> None:
         """HUMAN_ALIGN 一步：从手保持不动，打印主从差值，等操作员对齐后按 c。"""
-        self._hold()  # 从手保持在接管瞬间的姿态，不响应主手
+        self._hold()  # 从手保持在接管瞬间的姿态，不响应主手（env.step 故障由主循环兜底急停）
+        # 读主手算差值只用于显示：主手瞬时读取失败（对齐期尚未真正遥操）不应急停整场，
+        # 跳过本周期显示即可，从手仍由上面的 _hold 冻结（对齐尚未开始，无安全风险）。
         follower = np.asarray(self.obs["joint_positions"], dtype=np.float32)
-        delta = self.teleop.pose_delta_to(follower)
+        try:
+            delta = self.teleop.pose_delta_to(follower)
+        except Exception as e:  # noqa: BLE001 - 仅显示用，读失败跳过本周期
+            print(f"[ALIGN][WARN] 读主手失败，跳过本周期差值显示: {e!r}")
+            return
         aligned = delta < self.args.align_threshold_rad
         flag = "✓达标" if aligned else "…继续摆主手"
         print(f"[ALIGN] 主从最大关节差 {delta:.3f} rad (门限 {self.args.align_threshold_rad}) {flag}")
@@ -310,14 +366,25 @@ class InterventionRuntime:
             settle_count += 1
         print(f"[HANDOFF] settle 保持 {settle_count} 帧 ({self.args.handoff_settle_ms:.0f} ms)")
 
-        # 步骤 5：读全新观测（禁止复用接管前 obs，确保 VLA 看到人工完成后的真实状态）
-        self.obs = fresh_obs(self.env, self.last_action)
-
-        # 步骤 6：用新 obs 重新推理，新 chunk 入已清空队列
-        observation = build_observation(self.env, self.args, self.last_action)
-        chunk = self.vla.predict(observation)
+        # 步骤 5+6：读全新观测 + 重新推理。交还路径上任一步失败都不能把机械臂留在无人
+        # 管的中间态（人已松手、主手可能已解锁），必须急停。整段包 try：
+        #   - fresh_obs/get_obs 通信故障
+        #   - predict WebSocket 断开/超时
+        #   - 返回空 chunk / NaN
+        try:
+            # 步骤 5：读全新观测（禁止复用接管前 obs，确保 VLA 看到人工完成后的真实状态）
+            self.obs = fresh_obs(self.env, self.last_action)
+            # 步骤 6：用新 obs 重新推理，新 chunk 入已清空队列
+            observation = build_observation(self.env, self.args, self.last_action)
+            chunk = self.vla.predict(observation)
+        except Exception as e:  # noqa: BLE001
+            print(f"[HANDOFF][ERROR] 读观测或重新推理失败: {e!r}")
+            self._hold_safe()
+            self._emergency(f"交还时读观测/推理失败: {e!r}")
+            return
         if chunk.shape[0] == 0:
             print("[HANDOFF][WARN] VLA 返回空 chunk，无法继续，转 EMERGENCY_STOP")
+            self._hold_safe()
             self._emergency("交还后 VLA 推理返回空 chunk")
             return
         self.vla.fill_queue(chunk, self.args.exe_chunk)
@@ -432,7 +499,11 @@ class InterventionRuntime:
         mode = self.sm.mode
         if cmd == im.CMD_CONFIRM_ALIGN and mode == ControlMode.HUMAN_ALIGN:
             follower = np.asarray(self.obs["joint_positions"], dtype=np.float32)
-            delta = self.teleop.pose_delta_to(follower)
+            try:
+                delta = self.teleop.pose_delta_to(follower)
+            except Exception as e:  # noqa: BLE001 - 读主手失败：拒绝放行，留在对齐态
+                print(f"[ALIGN][WARN] 确认对齐时读主手失败，请重试 c: {e!r}")
+                return
             if delta < self.args.align_threshold_rad:
                 # 对齐达标：只转态，不在此锚定。因为此刻主手是锁定态，解锁会因重力垂一下，
                 # 起点必须在解锁并握稳后再锚（见 _step_human），否则那一垂会被增量映射跟出去。
@@ -484,15 +555,31 @@ class InterventionRuntime:
                 print("[intervention] stdin 关闭，退出")
                 break
 
+            # 录制写盘故障：writer 线程死掉/磁盘满时置位，立即急停（对齐纯 VLA 脚本行为）
+            if self.recorder is not None and self.recorder.writer_failed:
+                print(f"[intervention][ERROR] 录制写盘故障: {self.recorder.writer_error!r}")
+                self._hold_safe()
+                self._emergency(f"录制写盘故障: {self.recorder.writer_error!r}")
+                break
+
+            # 各状态一步。env.step / env.get_obs 的 ZMQ 通信故障、相机未就绪等未被
+            # 各 _step_* 内部消化的异常，在此统一兜底急停：保持位姿、停机、退出循环，
+            # 绝不把机械臂留在无人管的运动中（方案 §8 通信超时 / 验收测试9）。
             mode = self.sm.mode
-            if mode == ControlMode.VLA_CONTROL:
-                self._step_vla()
-            elif mode == ControlMode.HUMAN_ALIGN:
-                self._step_align()
-            elif mode == ControlMode.HUMAN_CONTROL:
-                self._step_human()
-            elif mode == ControlMode.HANDOFF_BACK:
-                self._step_handoff()
+            try:
+                if mode == ControlMode.VLA_CONTROL:
+                    self._step_vla()
+                elif mode == ControlMode.HUMAN_ALIGN:
+                    self._step_align()
+                elif mode == ControlMode.HUMAN_CONTROL:
+                    self._step_human()
+                elif mode == ControlMode.HANDOFF_BACK:
+                    self._step_handoff()
+            except Exception as e:  # noqa: BLE001 - 主循环最后一道兜底
+                print(f"[intervention][ERROR] 控制步异常 (mode={mode.name}): {e!r}")
+                self._hold_safe()
+                self._emergency(f"控制步异常 (mode={mode.name}): {e!r}")
+                break
 
             self._sleep_rest(t0)
             t += 1
